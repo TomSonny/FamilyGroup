@@ -349,6 +349,12 @@ export class FamilyGroupController {
     if (method === 'POST' && subPath === 'heartbeat') {
       return this.handleHeartbeat(request, state, caller);
     }
+    if (method === 'GET' && subPath === 'updates/latest') {
+      return this.handleUpdateLatest();
+    }
+    if (method === 'GET' && subPath === 'updates/archive') {
+      return this.handleUpdateArchive(request);
+    }
 
     // Master-only endpoints
     if (caller.role !== 'master') {
@@ -898,6 +904,127 @@ export class FamilyGroupController {
 
     await this.saveState(state);
     return jsonResponse({ ok: true, policy: state.policy, state: buildScopedStateResponse(state, caller) });
+  }
+
+  _githubUpdateConfig() {
+    const repo = String(this.env?.GITHUB_REPO || 'TomSonny/FamilyGroup').trim();
+    const branch = String(this.env?.GITHUB_BRANCH || 'main').trim();
+    const ghToken = String(this.env?.GITHUB_TOKEN || '').trim();
+    const headers = {
+      'user-agent': 'family-quota-guard-worker',
+    };
+    if (ghToken) {
+      headers.authorization = `Bearer ${ghToken}`;
+    }
+    return { repo, branch, ghToken, headers };
+  }
+
+  async handleUpdateLatest() {
+    const { repo, branch, ghToken, headers } = this._githubUpdateConfig();
+    let manifest = null;
+    let lastStatus = 0;
+
+    if (!ghToken) {
+      try {
+        const rawRes = await fetch(
+          `https://raw.githubusercontent.com/${repo}/${encodeURIComponent(branch)}/plugin.json?t=${Date.now()}`,
+          { headers: { 'user-agent': 'family-quota-guard-worker', 'cache-control': 'no-cache' } }
+        );
+        lastStatus = rawRes.status;
+        if (rawRes.ok) {
+          manifest = await rawRes.json();
+        }
+      } catch {
+        // fall through to API
+      }
+    }
+
+    if (!manifest) {
+      const apiRes = await fetch(
+        `https://api.github.com/repos/${repo}/contents/plugin.json?ref=${encodeURIComponent(branch)}`,
+        {
+          headers: { ...headers, accept: 'application/vnd.github.raw+json' },
+        }
+      );
+      lastStatus = apiRes.status;
+      if (!apiRes.ok) {
+        if (apiRes.status === 404) {
+          return errorResponse(
+            `无法访问仓库 ${repo}（可能为私有仓库）。请将仓库设为 Public，或在 cloudflare-worker 目录执行 npx wrangler secret put GITHUB_TOKEN 配置只读 PAT。`,
+            404,
+            'GITHUB_REPO_PRIVATE_OR_MISSING'
+          );
+        }
+        return errorResponse(`GitHub 接口返回 HTTP ${apiRes.status}`, apiRes.status === 403 ? 502 : apiRes.status, 'GITHUB_UPSTREAM_ERROR');
+      }
+      manifest = await apiRes.json();
+    }
+
+    const remoteVersion = String(manifest?.version || '').trim();
+    if (!remoteVersion) {
+      return errorResponse('远端 plugin.json 缺少 version 字段。', 502, 'INVALID_REMOTE_MANIFEST');
+    }
+
+    let remoteSha = null;
+    let commitMessage = null;
+    let commitDate = null;
+    try {
+      const commitRes = await fetch(
+        `https://api.github.com/repos/${repo}/commits/${encodeURIComponent(branch)}`,
+        { headers: { ...headers, accept: 'application/vnd.github+json' } }
+      );
+      if (commitRes.ok) {
+        const c = await commitRes.json();
+        remoteSha = c?.sha ? String(c.sha).slice(0, 7) : null;
+        commitMessage = c?.commit?.message ? String(c.commit.message).split(/\r?\n/)[0].slice(0, 120) : null;
+        commitDate = c?.commit?.committer?.date || c?.commit?.author?.date || null;
+      }
+    } catch {
+      // optional metadata
+    }
+
+    return jsonResponse({
+      ok: true,
+      repoSlug: repo,
+      repoUrl: `https://github.com/${repo}`,
+      branch,
+      remoteVersion,
+      remoteSha,
+      commitMessage,
+      commitDate,
+      viaWorkerProxy: true,
+    });
+  }
+
+  async handleUpdateArchive(request) {
+    const url = new URL(request.url);
+    const format = url.searchParams.get('format') === 'tarball' ? 'tarball' : 'zip';
+    const { repo, branch, headers } = this._githubUpdateConfig();
+    const endpoint = `https://api.github.com/repos/${repo}/${format === 'tarball' ? 'tarball' : 'zipball'}/${encodeURIComponent(branch)}`;
+
+    const ghRes = await fetch(endpoint, {
+      headers: { ...headers, accept: 'application/vnd.github+json' },
+      redirect: 'follow',
+    });
+
+    if (!ghRes.ok) {
+      if (ghRes.status === 404) {
+        return errorResponse(
+          `无法下载仓库 ${repo} 更新包（可能为私有仓库）。请将仓库设为 Public，或在 Worker 配置只读 GITHUB_TOKEN。`,
+          404,
+          'GITHUB_REPO_PRIVATE_OR_MISSING'
+        );
+      }
+      return errorResponse(`下载更新包失败（GitHub HTTP ${ghRes.status}）`, 502, 'GITHUB_ARCHIVE_ERROR');
+    }
+
+    return new Response(ghRes.body, {
+      status: 200,
+      headers: {
+        'content-type': format === 'tarball' ? 'application/gzip' : 'application/zip',
+        'cache-control': 'no-store',
+      },
+    });
   }
 }
 

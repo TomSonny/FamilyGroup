@@ -9,7 +9,7 @@ import { FamilyGroupController } from '../cloudflare-worker/src/core.js';
 import { collectAgyUsage } from '../src/usageCollector.mjs';
 import { encodeJoinToken, decodeJoinToken, readOutbox } from '../src/config.mjs';
 import { extractNewTranscriptEvents } from '../src/transcriptParser.mjs';
-import { compareSemver } from '../src/updater.mjs';
+import { applyHotUpdate, checkForUpdate, compareSemver } from '../src/updater.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(__dirname, '..');
@@ -832,7 +832,86 @@ async function main() {
     assert.ok(compareSemver('1.0.9', '1.0.10') < 0);
     assert.ok(compareSemver('v2.0.0', '1.9.9') > 0);
 
-    logPass('7. Regression tests: pre-join filter, bounded pending cap, 0%-drop clear, bonus reset, storage pruning, semver');
+    // End-to-end non-Git hot-update test via local mock Worker relay serving a real zip of PLUGIN_ROOT
+    const updStage = path.join(tmpRoot, 'upd-stage', 'FamilyGroup-main');
+    const updZip = path.join(tmpRoot, 'update.zip');
+    fs.mkdirSync(updStage, { recursive: true });
+    for (const f of ['plugin.json', 'mcp_config.json', 'hooks.json', 'README.md', 'package.json']) {
+      fs.copyFileSync(path.join(PLUGIN_ROOT, f), path.join(updStage, f));
+    }
+    for (const d of ['assets', 'dist', 'hooks', 'rules', 'skills', 'src']) {
+      fs.cpSync(path.join(PLUGIN_ROOT, d), path.join(updStage, d), { recursive: true });
+    }
+    execFileSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `Compress-Archive -Path '${updStage.replace(/'/g, "''")}' -DestinationPath '${updZip.replace(/'/g, "''")}' -Force`,
+      ],
+      { windowsHide: true }
+    );
+    const updZipBuf = fs.readFileSync(updZip);
+    const relayServer = http.createServer((req, res) => {
+      if (req.url.endsWith('/updates/latest')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: true,
+          repoSlug: 'TomSonny/FamilyGroup',
+          repoUrl: 'https://github.com/TomSonny/FamilyGroup',
+          branch: 'main',
+          remoteVersion: '1.1.0',
+          remoteSha: 'abc1234',
+          commitMessage: 'Test relay update',
+          viaWorkerProxy: true,
+        }));
+        return;
+      }
+      if (req.url.includes('/updates/archive')) {
+        res.writeHead(200, { 'content-type': 'application/zip' });
+        res.end(updZipBuf);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => relayServer.listen(0, '127.0.0.1', r));
+    try {
+      const relayPort = relayServer.address().port;
+      const fakePlugin = path.join(tmpRoot, 'fake-member-plugin');
+      const fakeData = path.join(tmpRoot, 'fake-member-data');
+      fs.mkdirSync(path.join(fakePlugin, 'node_modules'), { recursive: true });
+      fs.mkdirSync(fakeData, { recursive: true });
+      const realPkg = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'package.json'), 'utf8'));
+      fs.writeFileSync(path.join(fakePlugin, 'plugin.json'), JSON.stringify({ name: 'family-quota-guard', version: '1.0.0' }));
+      fs.writeFileSync(path.join(fakePlugin, 'package.json'), JSON.stringify({ name: realPkg.name, version: '1.0.0', type: 'module', private: true, dependencies: realPkg.dependencies }));
+      fs.writeFileSync(path.join(fakePlugin, 'node_modules', 'sentinel.txt'), 'KEEP_NODE_MODULES');
+      fs.writeFileSync(path.join(fakeData, 'config.json'), JSON.stringify({
+        role: 'member',
+        workerUrl: `http://127.0.0.1:${relayPort}`,
+        familyId: 'fam_upd',
+        token: 'tok_upd',
+      }));
+
+      const checkInfo = await checkForUpdate({ pluginRoot: fakePlugin, dataDir: fakeData });
+      assert.equal(checkInfo.hasUpdate, true);
+      assert.equal(checkInfo.source, 'worker_proxy');
+      assert.equal(checkInfo.remoteVersion, '1.1.0');
+
+      const applyRes = await applyHotUpdate({ pluginRoot: fakePlugin, dataDir: fakeData, triggerMcpReload: false });
+      assert.equal(applyRes.updated, true);
+      assert.equal(applyRes.newVersion, '1.1.0');
+      assert.equal(applyRes.depsReinstalled, false);
+      assert.equal(JSON.parse(fs.readFileSync(path.join(fakePlugin, 'plugin.json'), 'utf8')).version, '1.1.0');
+      assert.ok(fs.existsSync(path.join(fakePlugin, 'dist', 'dashboard.html')));
+      assert.equal(fs.readFileSync(path.join(fakePlugin, 'node_modules', 'sentinel.txt'), 'utf8'), 'KEEP_NODE_MODULES');
+      assert.equal(JSON.parse(fs.readFileSync(path.join(fakeData, 'config.json'), 'utf8')).token, 'tok_upd');
+    } finally {
+      await new Promise((r) => relayServer.close(() => r()));
+    }
+
+    logPass('7. Regression tests: pre-join filter, bounded pending cap, 0%-drop clear, bonus reset, storage pruning, semver, worker relay hot-update');
 
     // 8. Syntax check Cloudflare Worker entrypoint via node --check
     for (const rel of ['cloudflare-worker/src/attribution.js', 'cloudflare-worker/src/core.js', 'cloudflare-worker/src/familyDO.js', 'cloudflare-worker/src/index.js']) {

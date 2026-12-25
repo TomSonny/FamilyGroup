@@ -20,6 +20,11 @@
    ```bash
    npx wrangler secret put BOOTSTRAP_SECRET
    ```
+4. **（可选）私有 GitHub 仓库热更新代理**：
+   如果插件维护仓库保持 Private，可配置只读 Fine-grained PAT（仅授权 `Contents: Read-only`），让所有成员通过本 Worker 代理一键热更新而无需在本地配任何 GitHub 凭证：
+   ```bash
+   npx wrangler secret put GITHUB_TOKEN
+   ```
    随后在 Antigravity 的 **Family Quota Guard** 面板「初始化母号」时填写同一个 Worker URL（及可选的 `bootstrapSecret`）即可完成建组！
 
 ## 健康检查

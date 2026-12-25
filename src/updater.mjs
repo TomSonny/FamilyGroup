@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { loadState, PLUGIN_ROOT, saveState } from './config.mjs';
+import { loadConfig, loadState, normalizeWorkerUrl, PLUGIN_ROOT, saveState } from './config.mjs';
 
 export const DEFAULT_REPO = 'TomSonny/FamilyGroup';
 export const DEFAULT_BRANCH = 'main';
@@ -97,6 +97,11 @@ async function fetchRemoteManifest(repoSlug, branch, timeoutMs) {
     signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) {
+    if (res.status === 404) {
+      throw new Error(
+        `无法获取远端版本信息（HTTP 404）：仓库 ${repoSlug} 可能为私有仓库。请将仓库设为 Public，或在 cloudflare-worker 目录执行 npx wrangler secret put GITHUB_TOKEN 配置只读 PAT 后重试。`
+      );
+    }
     throw new Error(`无法获取远端版本信息（HTTP ${res.status}）`);
   }
   return await res.json();
@@ -124,6 +129,23 @@ async function fetchLatestCommitInfo(repoSlug, branch) {
   }
 }
 
+function getWorkerRelayInfo(dataDir) {
+  if (!dataDir) return null;
+  try {
+    const cfg = loadConfig(dataDir);
+    if (cfg && cfg.role !== 'unconfigured' && cfg.workerUrl && cfg.familyId && cfg.token) {
+      return {
+        workerUrl: normalizeWorkerUrl(cfg.workerUrl),
+        familyId: String(cfg.familyId).trim(),
+        token: String(cfg.token).trim(),
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
 export async function checkForUpdate({
   pluginRoot = PLUGIN_ROOT,
   dataDir,
@@ -131,17 +153,56 @@ export async function checkForUpdate({
   branch = DEFAULT_BRANCH,
   timeoutMs = 8000,
 } = {}) {
-  const repoSlug = parseRepoSlug(pluginRoot, repo);
-  const repoUrl = `https://github.com/${repoSlug}`;
+  let repoSlug = parseRepoSlug(pluginRoot, repo);
+  let repoUrl = `https://github.com/${repoSlug}`;
   const localVersion = readLocalVersion(pluginRoot);
   const checkedAt = new Date().toISOString();
 
-  const [manifest, commitInfo] = await Promise.all([
-    fetchRemoteManifest(repoSlug, branch, timeoutMs),
-    fetchLatestCommitInfo(repoSlug, branch),
-  ]);
+  let remoteVersion = '';
+  let remoteSha = null;
+  let commitMessage = null;
+  let commitDate = null;
+  let source = 'github_direct';
 
-  const remoteVersion = String(manifest?.version || '').trim();
+  const relay = getWorkerRelayInfo(dataDir);
+  if (relay && !repo) {
+    try {
+      const relayUrl = `${relay.workerUrl}/api/families/${encodeURIComponent(relay.familyId)}/updates/latest`;
+      const res = await fetch(relayUrl, {
+        headers: {
+          authorization: `Bearer ${relay.token}`,
+          accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.remoteVersion) {
+          remoteVersion = String(data.remoteVersion).trim();
+          remoteSha = data.remoteSha || null;
+          commitMessage = data.commitMessage || null;
+          commitDate = data.commitDate || null;
+          if (data.repoSlug) repoSlug = data.repoSlug;
+          if (data.repoUrl) repoUrl = data.repoUrl;
+          source = 'worker_proxy';
+        }
+      }
+    } catch {
+      // fall back to direct GitHub below
+    }
+  }
+
+  if (!remoteVersion) {
+    const [manifest, commitInfo] = await Promise.all([
+      fetchRemoteManifest(repoSlug, branch, timeoutMs),
+      fetchLatestCommitInfo(repoSlug, branch),
+    ]);
+    remoteVersion = String(manifest?.version || '').trim();
+    remoteSha = commitInfo?.remoteSha || null;
+    commitMessage = commitInfo?.commitMessage || null;
+    commitDate = commitInfo?.commitDate || null;
+  }
+
   if (!remoteVersion) {
     throw new Error('远端 plugin.json 缺少 version 字段');
   }
@@ -152,10 +213,11 @@ export async function checkForUpdate({
     checkedAt,
     localVersion,
     remoteVersion,
-    remoteSha: commitInfo?.remoteSha || null,
-    commitMessage: commitInfo?.commitMessage || null,
-    commitDate: commitInfo?.commitDate || null,
+    remoteSha,
+    commitMessage,
+    commitDate,
     hasUpdate,
+    source,
     repoSlug,
     repoUrl,
     branch,
@@ -273,22 +335,54 @@ export async function applyHotUpdate({
       const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'fqg-update-'));
       try {
         const isWin = process.platform === 'win32';
-        const archiveUrl = isWin
+        const format = isWin ? 'zip' : 'tarball';
+        const directUrl = isWin
           ? `https://codeload.github.com/${info.repoSlug}/zip/refs/heads/${encodeURIComponent(branch)}`
           : `https://codeload.github.com/${info.repoSlug}/tar.gz/refs/heads/${encodeURIComponent(branch)}`;
         const archivePath = path.join(tmpBase, isWin ? 'update.zip' : 'update.tar.gz');
         const extractDir = path.join(tmpBase, 'extracted');
         fs.mkdirSync(extractDir, { recursive: true });
 
-        const res = await fetch(archiveUrl, {
-          headers: { 'user-agent': 'family-quota-guard-updater' },
-          signal: AbortSignal.timeout(45_000),
-        });
-        if (!res.ok) {
-          throw new Error(`下载更新包失败（HTTP ${res.status}）`);
+        const relay = getWorkerRelayInfo(dataDir);
+        const candidates = [];
+        if (relay && !repo && info.source === 'worker_proxy') {
+          candidates.push({
+            url: `${relay.workerUrl}/api/families/${encodeURIComponent(relay.familyId)}/updates/archive?format=${format}`,
+            headers: { authorization: `Bearer ${relay.token}` },
+          });
         }
-        const buf = Buffer.from(await res.arrayBuffer());
-        fs.writeFileSync(archivePath, buf);
+        candidates.push({
+          url: directUrl,
+          headers: { 'user-agent': 'family-quota-guard-updater' },
+        });
+        if (relay && !repo && info.source !== 'worker_proxy') {
+          candidates.push({
+            url: `${relay.workerUrl}/api/families/${encodeURIComponent(relay.familyId)}/updates/archive?format=${format}`,
+            headers: { authorization: `Bearer ${relay.token}` },
+          });
+        }
+
+        let downloadedBuf = null;
+        let lastErrMsg = '';
+        for (const cand of candidates) {
+          try {
+            const res = await fetch(cand.url, {
+              headers: cand.headers,
+              signal: AbortSignal.timeout(45_000),
+            });
+            if (res.ok) {
+              downloadedBuf = Buffer.from(await res.arrayBuffer());
+              break;
+            }
+            lastErrMsg = `HTTP ${res.status}`;
+          } catch (e) {
+            lastErrMsg = e?.message || String(e);
+          }
+        }
+        if (!downloadedBuf) {
+          throw new Error(`下载更新包失败（${lastErrMsg || '未知错误'}）`);
+        }
+        fs.writeFileSync(archivePath, downloadedBuf);
 
         if (isWin) {
           execFileSync(
