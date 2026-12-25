@@ -1,0 +1,11 @@
+name = "family-quota-guard-sync"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+[[durable_objects.bindings]]
+name = "FAMILY_GROUP"
+class_name = "FamilyGroupDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["FamilyGroupDO"]

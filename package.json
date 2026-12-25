@@ -1,0 +1,20 @@
+{
+  "name": "family-quota-guard-plugin",
+  "version": "1.1.0",
+  "description": "Antigravity plugin for Google Family Group weekly quota sync, per-member caps, reserve floor protection, and Cloudflare Worker sync.",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "build:ui": "node scripts/build-ui.mjs",
+    "verify": "node scripts/verify-plugin.mjs",
+    "pack:member": "node scripts/pack-member.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}

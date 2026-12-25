@@ -1,0 +1,44 @@
+{
+  "family-quota-guard-enforcement": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./hooks/hook-entry.mjs SessionStart",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./hooks/hook-entry.mjs PreInvocation",
+        "timeout": 6
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "node ./hooks/hook-entry.mjs PostInvocation",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./hooks/hook-entry.mjs Stop",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/hook-entry.mjs PreToolUse",
+            "timeout": 4
+          }
+        ]
+      }
+    ]
+  }
+}

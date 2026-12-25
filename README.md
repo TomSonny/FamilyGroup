@@ -1,0 +1,68 @@
+# Family Quota Guard
+
+用于 **Google Antigravity** 的家庭组周额度同步与管控插件：通过 **Cloudflare Worker 免费套餐** 24 小时在线同步家庭组成员的周额度用量，支持母号查看全员进度、设置每名成员的周额度阈值、保留母号预留底线，并在到达阈值或离线超时时自动阻断继续消耗。
+
+## 核心能力
+
+- **24 小时云端同步（Cloudflare Workers Free 套餐）**：基于 SQLite-backed Durable Objects，零外部依赖，单条 `npx wrangler deploy` 命令即可部署（每天免费 100,000 请求）。
+- **双桶共享周额度池 + 独立额度切换**：
+  - 默认 `shared_pool` 模式：分别统计 **Gemini** 与 **Claude / GPT（3P）** 周额度桶，结合 `agy usage --json` 官方余量快照与 `transcript.jsonl` 加权 Token 归因（单人活跃 100% 归因，多人并发按成本比例分摊）。
+  - 支持母号一键切换为 `individual`（按成员各自 `1 - remaining_fraction` 统计）。
+- **硬拦截与母号预留底线**：
+  - 成员用量达到上限（支持设为 `0%` 彻底禁用某个模型桶）、被母号暂停、或共享池剩余跌破母号预留底线时，`PreInvocation` / `PreToolUse` Hook 自动拦截并给出明确原因与重置时间。
+- **离线宽限 + 严格拦截（默认 10 分钟）**：
+  - 宽限期内继续按本地缓存阈值 + 离线增量估算拦截；超时仍无法连接同步服务则严格阻断。网络恢复后自动冲刷 `outbox.jsonl` 并幂等去重。
+- **异常检测**：
+  - 共享池下降 ≥ 0.5% 且无活跃上报时记录「无归因消耗」告警。
+  - 成员超过 15 分钟未上报心跳时在母号面板提示。
+- **原生 MCP App 可视化控制台**：
+  - 支持从侧边栏（`+`）或全局左侧导航直接打开 **Family Quota Guard**。
+
+## 快速开始
+
+### 1. 部署 Cloudflare Worker（只需母号操作一次）
+
+```powershell
+cd "$env:USERPROFILE\.gemini\config\plugins\family-quota-guard\cloudflare-worker"
+npx wrangler login
+npx wrangler deploy
+```
+
+（可选）保护初始化接口：
+```powershell
+npx wrangler secret put BOOTSTRAP_SECRET
+```
+
+### 2. 母号初始化
+
+在 Antigravity 打开 **Family Quota Guard** 面板 → **「我是母号（创建家庭组）」** → 填入 Worker URL、家庭组名称、预留底线与离线宽限时间 → 点击「创建家庭组并初始化母号」。
+
+### 3. 成员加入
+
+1. 母号在面板 **「邀请与成员包」** 页生成邀请令牌（`fqg1:...`）。
+2. 成员在自己的 Antigravity 安装本插件后，打开 **Family Quota Guard** 面板 → **「我是成员（加入家庭组）」** → 粘贴令牌即可自动加入并激活同步与拦截。
+
+## 插件热更新（GitHub 维护仓库）
+
+本项目在 [TomSonny/FamilyGroup](https://github.com/TomSonny/FamilyGroup)（`main` 分支）维护。
+
+- **自动检测**：插件每 6 小时自动检查一次 GitHub `main` 分支上的 `plugin.json` 版本号。
+- **面板一键热更新**：打开 **Family Quota Guard** 面板 → 点击 **「检查更新」**，发现新版本后点击 **「一键热更新」**（或直接对话调用 `quota_check_update` / `quota_hot_update`）。
+- **安全无损**：
+  - 通过普通 zip 包安装的成员端**无需安装 `git`**、**无需重新 `npm install`**，也**不会覆盖** `node_modules` 或成员本地凭证（`plugin_data`）；
+  - 通过 `git clone` 维护的开发端会自动执行 `git pull --ff-only origin main`（若存在未提交修改默认中止保护）；
+  - 完成后 Hooks 与新版面板立即生效，MCP 服务会在 1 秒内自动触发重载。
+
+## 开发与校验
+
+```powershell
+cd "$env:USERPROFILE\.gemini\config\plugins\family-quota-guard"
+npm run build:ui
+npm run verify
+npm run pack:member
+```
+
+## 架构说明与边界
+
+- 额度硬拦截由本机 Antigravity 客户端的 `hooks.json` 执行；如果某成员在本机卸载/禁用插件或绕过客户端直接使用网页端消耗同一家庭组额度，共享池会检测到「无归因消耗」并向母号告警。
+- `agy usage --json` 在 Windows 上约需 10 秒，因此**绝不会**在 Hook 主路径同步调用，仅在后台 `refresh-worker.mjs`、MCP 定时轮询或用户点击「立即同步」时执行。

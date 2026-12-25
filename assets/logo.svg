@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="shieldGrad" x1="20" y1="16" x2="108" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <linearGradient id="gaugeGrad" x1="36" y1="78" x2="92" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="65%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#F87171"/>
+    </linearGradient>
+  </defs>
+  <!-- Shield with ~10% outer margin -->
+  <path d="M64 13L106 28V61C106 87 88.5 104.5 64 115C39.5 104.5 22 87 22 61V28L64 13Z" fill="url(#shieldGrad)" stroke="#0F172A" stroke-opacity="0.28" stroke-width="3"/>
+  <!-- Inner dark backing for crisp contrast on light and dark themes -->
+  <path d="M64 21L98 33.2V60.5C98 81.8 83.8 96.4 64 105.6C44.2 96.4 30 81.8 30 60.5V33.2L64 21Z" fill="#0F172A" fill-opacity="0.9"/>
+  <!-- Quota gauge arc -->
+  <path d="M40 72A24 24 0 1 1 88 72" stroke="#334155" stroke-width="7" stroke-linecap="round"/>
+  <path d="M40 72A24 24 0 0 1 82 54" stroke="url(#gaugeGrad)" stroke-width="7" stroke-linecap="round"/>
+  <!-- Family silhouettes (center parent + two side members) -->
+  <circle cx="64" cy="59" r="6.5" fill="#F8FAFC"/>
+  <path d="M53 80C53 73.5 57.8 69 64 69C70.2 69 75 73.5 75 80" stroke="#F8FAFC" stroke-width="5" stroke-linecap="round"/>
+  <circle cx="46" cy="67" r="4.5" fill="#93C5FD"/>
+  <path d="M39.5 82C39.5 77.6 42.3 74.8 46.5 74.8" stroke="#93C5FD" stroke-width="4" stroke-linecap="round"/>
+  <circle cx="82" cy="67" r="4.5" fill="#7DD3FC"/>
+  <path d="M88.5 82C88.5 77.6 85.7 74.8 81.5 74.8" stroke="#7DD3FC" stroke-width="4" stroke-linecap="round"/>
+  <!-- Reserve floor tick -->
+  <circle cx="84.5" cy="59" r="3" fill="#F87171" stroke="#0F172A" stroke-width="1.5"/>
+</svg>

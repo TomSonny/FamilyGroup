@@ -1,0 +1,460 @@
+import {
+  encodeJoinToken,
+  decodeJoinToken,
+  getCurrentPluginVersion,
+  loadConfig,
+  loadState,
+  maskToken,
+  normalizeWorkerUrl,
+  pruneOutboxByTurnIds,
+  readOutbox,
+  resolveDataDir,
+  saveConfig,
+  saveState,
+  summarizeConfigForModel,
+} from './config.mjs';
+import { evaluateLocalDecision } from './policyEngine.mjs';
+import { createSyncClient, SyncHttpError } from './syncClient.mjs';
+import { applyHotUpdate, checkForUpdate, UPDATE_CHECK_INTERVAL_MS } from './updater.mjs';
+import { collectAgyUsage } from './usageCollector.mjs';
+
+export function applyServerStateSnapshot(state, serverData) {
+  const nowIso = new Date().toISOString();
+  state.lastSuccessfulSyncAt = nowIso;
+  state.lastSyncAttemptAt = nowIso;
+  state.lastSyncError = null;
+  state.authRevoked = false;
+
+  if (serverData.policy) state.cachedPolicy = serverData.policy;
+  if (serverData.poolState) state.cachedPoolState = serverData.poolState;
+  if (serverData.memberState) state.cachedMemberState = serverData.memberState;
+  if (serverData.decision) state.cachedDecision = serverData.decision;
+  if (Array.isArray(serverData.members)) state.cachedMembers = serverData.members;
+  if (Array.isArray(serverData.invites)) state.cachedInvites = serverData.invites;
+  if (Array.isArray(serverData.anomalies)) state.cachedAnomalies = serverData.anomalies;
+  if (Array.isArray(serverData.events)) state.cachedEvents = serverData.events;
+  if (Array.isArray(serverData.history)) state.cachedHistory = serverData.history;
+}
+
+export class QuotaManager {
+  constructor(dataDir = resolveDataDir()) {
+    this.dataDir = dataDir;
+    this.pollTimer = null;
+    this.pollBusy = false;
+  }
+
+  getLocalStatus() {
+    const config = loadConfig(this.dataDir);
+    const state = loadState(this.dataDir);
+    const outboxCount = readOutbox(this.dataDir, 1000).length;
+    const isOffline = Boolean(state.lastSyncError) && (!state.lastSuccessfulSyncAt || Date.now() - Date.parse(state.lastSuccessfulSyncAt) > 60_000);
+    const decision = evaluateLocalDecision({ config, state, isOffline });
+    return {
+      pluginVersion: getCurrentPluginVersion(),
+      configured: config.role !== 'unconfigured' && Boolean(config.workerUrl && config.token),
+      config: summarizeConfigForModel(config),
+      policy: state.cachedPolicy,
+      poolState: state.cachedPoolState,
+      memberState: state.cachedMemberState,
+      decision,
+      members: config.role === 'master' ? (state.cachedMembers || []) : [],
+      invites: config.role === 'master' ? (state.cachedInvites || []).map((inv) => ({
+        ...inv,
+        joinToken: encodeJoinToken({
+          workerUrl: config.workerUrl,
+          familyId: config.familyId,
+          inviteCode: inv.code,
+          familyName: state.cachedPolicy?.familyName || '',
+          geminiWeeklyLimitPct: inv.geminiWeeklyLimitPct,
+          thirdPartyWeeklyLimitPct: inv.thirdPartyWeeklyLimitPct,
+        }),
+      })) : [],
+      anomalies: config.role === 'master' ? (state.cachedAnomalies || []) : [],
+      events: config.role === 'master' ? (state.cachedEvents || []) : [],
+      history: config.role === 'master' ? (state.cachedHistory || []) : [],
+      localUsageSnapshot: state.usageSnapshot,
+      updateMeta: state.updateMeta || null,
+      syncMeta: {
+        lastSuccessfulSyncAt: state.lastSuccessfulSyncAt,
+        lastSyncAttemptAt: state.lastSyncAttemptAt,
+        lastSyncError: state.lastSyncError,
+        lastUsageSnapshotAt: state.lastUsageSnapshotAt,
+        authRevoked: Boolean(state.authRevoked),
+        outboxCount,
+        localOfflinePending: state.localOfflinePending,
+      },
+    };
+  }
+
+  getSafeSummaryForModel(fullStatus = this.getLocalStatus()) {
+    return {
+      pluginVersion: fullStatus.pluginVersion,
+      configured: fullStatus.configured,
+      role: fullStatus.config.role,
+      familyId: fullStatus.config.familyId,
+      familyName: fullStatus.policy?.familyName || null,
+      displayName: fullStatus.config.displayName,
+      workerUrl: fullStatus.config.workerUrl,
+      tokenMasked: fullStatus.config.tokenMasked,
+      mode: fullStatus.policy?.mode || null,
+      reserveFloorPct: fullStatus.policy?.reserveFloorPct || null,
+      offlinePolicy: fullStatus.policy?.offlinePolicy || null,
+      decision: fullStatus.decision,
+      poolState: fullStatus.poolState,
+      memberState: fullStatus.memberState,
+      members: fullStatus.config.role === 'master' ? fullStatus.members : undefined,
+      activeInvites: fullStatus.config.role === 'master'
+        ? fullStatus.invites.filter((i) => i.active).map((i) => ({
+            code: i.code,
+            label: i.label,
+            geminiWeeklyLimitPct: i.geminiWeeklyLimitPct,
+            thirdPartyWeeklyLimitPct: i.thirdPartyWeeklyLimitPct,
+            expiresAt: i.expiresAt,
+            usedCount: i.usedCount,
+            maxUses: i.maxUses,
+          }))
+        : undefined,
+      anomaliesCount: fullStatus.anomalies?.length || 0,
+      latestAnomalies: fullStatus.anomalies?.slice(0, 3),
+      updateMeta: fullStatus.updateMeta || null,
+      syncMeta: fullStatus.syncMeta,
+    };
+  }
+
+  async syncNow({ collectUsage = true, fromHook = false } = {}) {
+    const config = loadConfig(this.dataDir);
+    const state = loadState(this.dataDir);
+
+    if (config.role === 'unconfigured' || !config.workerUrl || !config.token) {
+      if (collectUsage) {
+        try {
+          const snap = await collectAgyUsage();
+          state.usageSnapshot = snap;
+          state.lastUsageSnapshotAt = snap.capturedAt;
+          saveState(this.dataDir, state);
+        } catch {
+          // non-fatal when unconfigured
+        }
+      }
+      return this.getLocalStatus();
+    }
+
+    let snapshot = null;
+    if (collectUsage) {
+      try {
+        snapshot = await collectAgyUsage();
+        state.usageSnapshot = snapshot;
+        state.lastUsageSnapshotAt = snapshot.capturedAt;
+      } catch (err) {
+        state.lastSyncError = err.message;
+      }
+    }
+
+    const outbox = readOutbox(this.dataDir, 200);
+    const client = createSyncClient(config);
+    state.lastSyncAttemptAt = new Date().toISOString();
+
+    try {
+      if (outbox.length > 0 || snapshot) {
+        const rep = await client.report({
+          events: outbox,
+          snapshot,
+          fromHook,
+          clientVersion: getCurrentPluginVersion(),
+        }, 8000);
+
+        const confirmed = new Set([...(rep.acceptedTurnIds || []), ...(rep.duplicateTurnIds || [])]);
+        if (confirmed.size > 0) {
+          pruneOutboxByTurnIds(this.dataDir, confirmed);
+          state.localOfflinePending = {
+            gemini: { costUnits: 0, tokens: 0 },
+            thirdParty: { costUnits: 0, tokens: 0 },
+          };
+        }
+        applyServerStateSnapshot(state, rep);
+      }
+
+      const full = await client.getState(8000);
+      applyServerStateSnapshot(state, full);
+      saveState(this.dataDir, state);
+    } catch (err) {
+      state.lastSyncError = err.message;
+      if (err instanceof SyncHttpError && err.authError) {
+        state.authRevoked = true;
+      }
+      saveState(this.dataDir, state);
+      if (err instanceof SyncHttpError && err.authError) {
+        throw err;
+      }
+    }
+
+    return this.getLocalStatus();
+  }
+
+  async setupMaster({
+    workerUrl,
+    familyName = '我的家庭组',
+    displayName = '母号管理员',
+    mode = 'shared_pool',
+    geminiReserveFloorPct = 20,
+    thirdPartyReserveFloorPct = 20,
+    offlineMode = 'grace_strict',
+    graceMinutes = 10,
+    bootstrapSecret = '',
+  }) {
+    const cleanUrl = normalizeWorkerUrl(workerUrl);
+    const client = createSyncClient({ workerUrl: cleanUrl });
+
+    let snapshot = null;
+    try {
+      snapshot = await collectAgyUsage({ timeoutMs: 20000 });
+    } catch {
+      snapshot = null;
+    }
+
+    const res = await client.initFamily(cleanUrl, {
+      familyName,
+      displayName,
+      mode,
+      reserveFloorPct: {
+        gemini: Number(geminiReserveFloorPct),
+        thirdParty: Number(thirdPartyReserveFloorPct),
+      },
+      offlinePolicy: {
+        mode: offlineMode,
+        graceMinutes: Number(graceMinutes),
+      },
+      bootstrapSecret: bootstrapSecret || undefined,
+      snapshot,
+      clientVersion: getCurrentPluginVersion(),
+    });
+
+    const newConfig = {
+      role: 'master',
+      workerUrl: cleanUrl,
+      familyId: res.familyId,
+      memberId: res.masterMemberId,
+      displayName,
+      token: res.masterToken,
+      configuredAt: new Date().toISOString(),
+    };
+    saveConfig(this.dataDir, newConfig);
+
+    const state = loadState(this.dataDir);
+    if (snapshot) {
+      state.usageSnapshot = snapshot;
+      state.lastUsageSnapshotAt = snapshot.capturedAt;
+    }
+    applyServerStateSnapshot(state, res.state);
+    saveState(this.dataDir, state);
+
+    return this.getLocalStatus();
+  }
+
+  async joinFamily({ joinToken, workerUrl, familyId, inviteCode, displayName = '家庭成员' }) {
+    let resolved;
+    if (joinToken) {
+      resolved = decodeJoinToken(joinToken);
+    } else {
+      resolved = {
+        workerUrl: normalizeWorkerUrl(workerUrl),
+        familyId: String(familyId || '').trim(),
+        inviteCode: String(inviteCode || '').trim().toUpperCase(),
+      };
+    }
+
+    const client = createSyncClient({ workerUrl: resolved.workerUrl });
+    const res = await client.joinFamily(resolved.workerUrl, resolved.familyId, {
+      inviteCode: resolved.inviteCode,
+      displayName,
+      clientVersion: getCurrentPluginVersion(),
+    });
+
+    const newConfig = {
+      role: 'member',
+      workerUrl: resolved.workerUrl,
+      familyId: res.familyId,
+      memberId: res.memberId,
+      displayName,
+      token: res.memberToken,
+      configuredAt: new Date().toISOString(),
+    };
+    saveConfig(this.dataDir, newConfig);
+
+    const state = loadState(this.dataDir);
+    state.authRevoked = false;
+    state.localOfflinePending = {
+      gemini: { costUnits: 0, tokens: 0 },
+      thirdParty: { costUnits: 0, tokens: 0 },
+    };
+    applyServerStateSnapshot(state, res.state);
+    saveState(this.dataDir, state);
+
+    return this.getLocalStatus();
+  }
+
+  async createInvite({ label = '', geminiWeeklyLimitPct = 30, thirdPartyWeeklyLimitPct = 20, expiresHours = 168, maxUses = 1 }) {
+    const config = loadConfig(this.dataDir);
+    this._requireMaster(config);
+    const client = createSyncClient(config);
+    const res = await client.createInvite({
+      label,
+      geminiWeeklyLimitPct,
+      thirdPartyWeeklyLimitPct,
+      expiresHours,
+      maxUses,
+    });
+    const state = loadState(this.dataDir);
+    applyServerStateSnapshot(state, res.state);
+    saveState(this.dataDir, state);
+
+    const joinToken = encodeJoinToken({
+      workerUrl: config.workerUrl,
+      familyId: config.familyId,
+      inviteCode: res.invite.code,
+      familyName: state.cachedPolicy?.familyName || '',
+      geminiWeeklyLimitPct: res.invite.geminiWeeklyLimitPct,
+      thirdPartyWeeklyLimitPct: res.invite.thirdPartyWeeklyLimitPct,
+    });
+
+    return {
+      invite: { ...res.invite, joinToken },
+      status: this.getLocalStatus(),
+    };
+  }
+
+  async revokeInvite(code) {
+    const config = loadConfig(this.dataDir);
+    this._requireMaster(config);
+    const client = createSyncClient(config);
+    const res = await client.revokeInvite(code);
+    const state = loadState(this.dataDir);
+    applyServerStateSnapshot(state, res.state);
+    saveState(this.dataDir, state);
+    return this.getLocalStatus();
+  }
+
+  async updateMember(memberId, patch) {
+    const config = loadConfig(this.dataDir);
+    this._requireMaster(config);
+    const client = createSyncClient(config);
+    if (patch?.remove) {
+      const res = await client.removeMember(memberId);
+      const state = loadState(this.dataDir);
+      applyServerStateSnapshot(state, res.state);
+      saveState(this.dataDir, state);
+      return this.getLocalStatus();
+    }
+    const res = await client.updateMember(memberId, patch);
+    const state = loadState(this.dataDir);
+    applyServerStateSnapshot(state, res.state);
+    saveState(this.dataDir, state);
+    return this.getLocalStatus();
+  }
+
+  async updatePolicy(patch) {
+    const config = loadConfig(this.dataDir);
+    this._requireMaster(config);
+    const client = createSyncClient(config);
+    const res = await client.updatePolicy(patch);
+    const state = loadState(this.dataDir);
+    applyServerStateSnapshot(state, res.state);
+    saveState(this.dataDir, state);
+    return this.getLocalStatus();
+  }
+
+  async getAudit() {
+    const config = loadConfig(this.dataDir);
+    this._requireMaster(config);
+    const client = createSyncClient(config);
+    return client.getAudit();
+  }
+
+  async disconnect() {
+    const config = loadConfig(this.dataDir);
+    if (config.role !== 'unconfigured' && config.workerUrl && config.token) {
+      try {
+        const client = createSyncClient(config);
+        await client.heartbeat({ status: 'disconnected', clientVersion: getCurrentPluginVersion() }, 2000);
+      } catch {
+        // non-fatal
+      }
+    }
+    saveConfig(this.dataDir, {
+      role: 'unconfigured',
+      workerUrl: '',
+      familyId: '',
+      memberId: '',
+      displayName: '',
+      token: '',
+      configuredAt: null,
+    });
+    const state = loadState(this.dataDir);
+    state.cachedPolicy = null;
+    state.cachedMemberState = null;
+    state.cachedPoolState = null;
+    state.cachedDecision = null;
+    state.cachedMembers = null;
+    state.cachedInvites = null;
+    state.cachedAnomalies = null;
+    state.cachedEvents = null;
+    state.cachedHistory = null;
+    state.authRevoked = false;
+    state.lastSuccessfulSyncAt = null;
+    state.lastSyncError = null;
+    saveState(this.dataDir, state);
+    return this.getLocalStatus();
+  }
+
+  async checkUpdate() {
+    await checkForUpdate({ dataDir: this.dataDir });
+    return this.getLocalStatus();
+  }
+
+  async applyUpdate({ force = false } = {}) {
+    const result = await applyHotUpdate({ dataDir: this.dataDir, force: Boolean(force), triggerMcpReload: true });
+    const status = this.getLocalStatus();
+    return { result, status };
+  }
+
+  startBackgroundPoller(intervalMs = 180_000) {
+    if (this.pollTimer) return;
+    this.pollTimer = setInterval(async () => {
+      if (this.pollBusy) return;
+      this.pollBusy = true;
+      try {
+        const config = loadConfig(this.dataDir);
+        if (config.role !== 'unconfigured' && config.workerUrl && config.token) {
+          await this.syncNow({ collectUsage: true });
+        }
+        const st = loadState(this.dataDir);
+        const lastCheckMs = st.updateMeta?.checkedAt ? Date.parse(st.updateMeta.checkedAt) : 0;
+        if (!Number.isFinite(lastCheckMs) || Date.now() - lastCheckMs >= UPDATE_CHECK_INTERVAL_MS) {
+          await checkForUpdate({ dataDir: this.dataDir }).catch(() => {});
+        }
+      } catch {
+        // swallow background errors
+      } finally {
+        this.pollBusy = false;
+      }
+    }, intervalMs);
+    if (typeof this.pollTimer.unref === 'function') {
+      this.pollTimer.unref();
+    }
+  }
+
+  stopBackgroundPoller() {
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+  }
+
+  _requireMaster(config) {
+    if (config.role !== 'master' || !config.workerUrl || !config.token) {
+      throw new Error('仅母号管理员可执行此操作，请先在面板中完成母号初始化。');
+    }
+  }
+}
+
+export { maskToken };

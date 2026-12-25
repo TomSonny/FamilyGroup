@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "quota": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/src/mcpServer.mjs",
+        "--data-dir=${PLUGIN_DATA}"
+      ]
+    }
+  }
+}

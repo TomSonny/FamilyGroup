@@ -1,0 +1,852 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { FamilyGroupController } from '../cloudflare-worker/src/core.js';
+import { collectAgyUsage } from '../src/usageCollector.mjs';
+import { encodeJoinToken, decodeJoinToken, readOutbox } from '../src/config.mjs';
+import { extractNewTranscriptEvents } from '../src/transcriptParser.mjs';
+import { compareSemver } from '../src/updater.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PLUGIN_ROOT = path.resolve(__dirname, '..');
+
+function logPass(name) {
+  console.log(`PASS: ${name}`);
+}
+
+class MemoryStorage {
+  constructor() {
+    this.map = new Map();
+  }
+  async get(key) {
+    const val = this.map.get(key);
+    return val === undefined ? undefined : structuredClone(val);
+  }
+  async put(key, val) {
+    this.map.set(key, structuredClone(val));
+  }
+}
+
+function startMockWorkerServer() {
+  const storage = new MemoryStorage();
+  const controller = new FamilyGroupController(storage, {});
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const rawBody = Buffer.concat(chunks);
+      const url = `http://127.0.0.1:${server.address().port}${req.url}`;
+      const fetchReq = new Request(url, {
+        method: req.method,
+        headers: req.headers,
+        body: req.method === 'GET' || req.method === 'HEAD' || rawBody.length === 0 ? undefined : rawBody,
+      });
+      const fetchRes = await controller.fetch(fetchReq);
+      res.statusCode = fetchRes.status;
+      fetchRes.headers.forEach((v, k) => res.setHeader(k, v));
+      const text = await fetchRes.text();
+      res.end(text);
+    } catch (err) {
+      res.statusCode = 500;
+      res.end(JSON.stringify({ ok: false, error: err.message }));
+    }
+  });
+
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      const port = server.address().port;
+      resolve({
+        server,
+        storage,
+        url: `http://127.0.0.1:${port}`,
+        close: () => new Promise((r) => server.close(() => r())),
+      });
+    });
+  });
+}
+
+async function api(baseUrl, pathname, { method = 'GET', token = '', body } = {}) {
+  const headers = {};
+  if (token) headers.authorization = `Bearer ${token}`;
+  if (body !== undefined) headers['content-type'] = 'application/json';
+  const res = await fetch(`${baseUrl}${pathname}`, {
+    method,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json();
+  return { status: res.status, data };
+}
+
+function runHook(eventName, payload, dataDir) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [path.join(PLUGIN_ROOT, 'hooks', 'hook-entry.mjs'), eventName], {
+      cwd: PLUGIN_ROOT,
+      env: { ...process.env, PLUGIN_DATA: dataDir, PLUGIN_ROOT },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (d) => { stdout += d; });
+    child.stderr.on('data', (d) => { stderr += d; });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      assert.equal(code, 0, `Hook ${eventName} exited with ${code}: ${stderr}`);
+      let parsed;
+      try {
+        parsed = JSON.parse(stdout.trim());
+      } catch (e) {
+        throw new Error(`Hook ${eventName} produced invalid JSON stdout: ${stdout}`);
+      }
+      resolve({ parsed, stderr });
+    });
+    child.stdin.end(JSON.stringify(payload));
+  });
+}
+
+function assertStrictPreInvocationSchema(obj) {
+  const allowedTop = new Set(['injectSteps', 'terminationBehavior']);
+  for (const key of Object.keys(obj)) {
+    assert.ok(allowedTop.has(key), `Unexpected top-level key in PreInvocation output: ${key}`);
+  }
+  if (obj.injectSteps) {
+    assert.ok(Array.isArray(obj.injectSteps), 'injectSteps must be array');
+    for (const s of obj.injectSteps) {
+      const keys = Object.keys(s);
+      for (const k of keys) {
+        assert.ok(['systemMessage', 'userMessage', 'errorMessage'].includes(k), `Invalid injectStep key: ${k}`);
+      }
+    }
+  }
+}
+
+async function runMcpSmokeTest(dataDir) {
+  const child = spawn(
+    process.execPath,
+    [path.join(PLUGIN_ROOT, 'src', 'mcpServer.mjs'), `--data-dir=${dataDir}`],
+    {
+      cwd: PLUGIN_ROOT,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    }
+  );
+
+  let buffer = '';
+  const pending = new Map();
+  let nextId = 1;
+  let stderr = '';
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (d) => { stderr += d; });
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    buffer += chunk;
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() || '';
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      let msg;
+      try { msg = JSON.parse(line); } catch { continue; }
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        const { resolve, reject } = pending.get(msg.id);
+        pending.delete(msg.id);
+        if (msg.error) reject(new Error(JSON.stringify(msg.error)));
+        else resolve(msg.result);
+      }
+    }
+  });
+
+  function request(method, params = {}) {
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`MCP timeout for ${method}. stderr=${stderr}`));
+      }, 10000);
+      pending.set(id, {
+        resolve: (v) => { clearTimeout(timer); resolve(v); },
+        reject: (e) => { clearTimeout(timer); reject(e); },
+      });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+  }
+
+  function notify(method, params = {}) {
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n');
+  }
+
+  try {
+    const initRes = await request('initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'verify-client', version: '1.0.0' },
+    });
+    assert.ok(initRes.serverInfo?.name === 'family-quota-guard', 'unexpected MCP server name');
+    notify('notifications/initialized', {});
+
+    const toolsRes = await request('tools/list', {});
+    const toolNames = toolsRes.tools.map((t) => t.name);
+    assert.ok(toolNames.includes('quota_open_dashboard'), 'missing quota_open_dashboard');
+    assert.ok(toolNames.includes('quota_status'), 'missing quota_status');
+    assert.ok(toolNames.includes('quota_check_update'), 'missing quota_check_update');
+    assert.ok(toolNames.includes('quota_hot_update'), 'missing quota_hot_update');
+    assert.ok(toolNames.includes('quota_app_get_state'), 'missing quota_app_get_state');
+    assert.ok(toolNames.includes('quota_app_check_update'), 'missing quota_app_check_update');
+    assert.ok(toolNames.includes('quota_app_apply_update'), 'missing quota_app_apply_update');
+    const dashTool = toolsRes.tools.find((t) => t.name === 'quota_open_dashboard');
+    assert.equal(dashTool._meta?.ui?.resourceUri, 'ui://family-quota/dashboard.html');
+    assert.ok(Array.isArray(dashTool._meta?.['com.google.antigravity/ui']?.entrypoints));
+
+    const resList = await request('resources/list', {});
+    assert.ok(resList.resources.some((r) => r.uri === 'ui://family-quota/dashboard.html'));
+
+    const resRead = await request('resources/read', { uri: 'ui://family-quota/dashboard.html' });
+    assert.equal(resRead.contents[0].mimeType, 'text/html;profile=mcp-app');
+    assert.ok(resRead.contents[0].text.includes('Family Quota Guard'));
+
+    const statusCall = await request('tools/call', { name: 'quota_status', arguments: {} });
+    const statusJson = JSON.parse(statusCall.content[0].text);
+    assert.equal(statusJson.configured, false);
+
+    const openCall = await request('tools/call', { name: 'quota_open_dashboard', arguments: {} });
+    assert.ok(openCall.structuredContent);
+
+    logPass('6. MCP server stdio initialize, tools/list, resources/read, tools/call');
+  } finally {
+    child.kill();
+  }
+}
+
+async function main() {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'fqg-verify-'));
+  try {
+    // 1. UI Build check
+    const distPath = path.join(PLUGIN_ROOT, 'dist', 'dashboard.html');
+    assert.ok(fs.existsSync(distPath), 'dist/dashboard.html missing; run npm run build:ui');
+    const html = fs.readFileSync(distPath, 'utf8');
+    const sizeBytes = Buffer.byteLength(html, 'utf8');
+    assert.ok(sizeBytes > 5000 && sizeBytes < 500 * 1024, `Unexpected dist/dashboard.html size: ${sizeBytes}`);
+    assert.ok(!html.includes('/*__INLINE_CSS__*/'), 'Unreplaced CSS placeholder');
+    assert.ok(!html.includes('/*__INLINE_JS__*/'), 'Unreplaced JS placeholder');
+    logPass(`1. UI bundle built cleanly (${(sizeBytes / 1024).toFixed(1)} KB)`);
+
+    // 2. Manifest & config validation
+    const pluginJson = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'), 'utf8'));
+    const allowedPluginKeys = new Set([
+      'name', 'description', 'logo', 'suggestedPrompts', 'displayName',
+      'version', 'author', 'homepage', 'repository', 'disabled',
+    ]);
+    for (const k of Object.keys(pluginJson)) {
+      assert.ok(allowedPluginKeys.has(k), `Unknown plugin.json key: ${k}`);
+    }
+    assert.equal(pluginJson.name, 'family-quota-guard');
+    assert.equal(pluginJson.suggestedPrompts.length, 3);
+    assert.ok(fs.existsSync(path.join(PLUGIN_ROOT, pluginJson.logo)));
+
+    const mcpJson = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'mcp_config.json'), 'utf8'));
+    assert.ok(mcpJson.mcpServers.quota.command === 'node');
+
+    const hooksJson = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'hooks.json'), 'utf8'));
+    assert.ok(hooksJson['family-quota-guard-enforcement'].PreInvocation.length === 1);
+    assert.ok(hooksJson['family-quota-guard-enforcement'].PreToolUse.length === 1);
+    assert.ok(hooksJson['family-quota-guard-enforcement'].PostInvocation.length === 1);
+    assert.ok(hooksJson['family-quota-guard-enforcement'].Stop.length === 1);
+    assert.ok(hooksJson['family-quota-guard-enforcement'].SessionStart.length === 1);
+
+    const wranglerToml = fs.readFileSync(path.join(PLUGIN_ROOT, 'cloudflare-worker', 'wrangler.toml'), 'utf8');
+    assert.ok(wranglerToml.includes('new_sqlite_classes = ["FamilyGroupDO"]'));
+
+    const jt = encodeJoinToken({
+      workerUrl: 'https://example.workers.dev/',
+      familyId: 'fam_test',
+      inviteCode: 'INV-12345-ABCDE',
+      familyName: '测试家庭',
+      geminiWeeklyLimitPct: 30,
+      thirdPartyWeeklyLimitPct: 10,
+    });
+    const decodedJt = decodeJoinToken(jt);
+    assert.equal(decodedJt.workerUrl, 'https://example.workers.dev');
+    assert.equal(decodedJt.familyId, 'fam_test');
+    assert.equal(decodedJt.inviteCode, 'INV-12345-ABCDE');
+    logPass('2. Manifests, hooks.json, wrangler.toml, and join token codec validated');
+
+    // 3. Real agy usage --json collector test
+    const realSnap = await collectAgyUsage({ timeoutMs: 25000 });
+    assert.equal(typeof realSnap.gemini.weeklyRemainingFraction, 'number');
+    assert.ok(realSnap.gemini.weeklyRemainingFraction >= 0 && realSnap.gemini.weeklyRemainingFraction <= 1);
+    assert.equal(typeof realSnap.thirdParty.weeklyRemainingFraction, 'number');
+    assert.ok(realSnap.gemini.weeklyResetTime, 'gemini weeklyResetTime should exist');
+    logPass(`3. Real agy usage --json collected (Gemini ${(realSnap.gemini.weeklyRemainingFraction * 100).toFixed(1)}%, 3P ${(realSnap.thirdParty.weeklyRemainingFraction * 100).toFixed(1)}%)`);
+
+    // 4. Cloudflare Worker Core + Local HTTP E2E
+    const mock = await startMockWorkerServer();
+    try {
+      const health = await api(mock.url, '/healthz');
+      assert.equal(health.status, 200);
+      assert.equal(health.data.ok, true);
+
+      const gReset1 = '2026-12-31T00:00:00Z';
+      const tReset1 = '2026-12-28T00:00:00Z';
+      const initRes = await api(mock.url, '/api/families/init', {
+        method: 'POST',
+        body: {
+          familyId: 'fam_e2e',
+          familyName: '测试家庭组',
+          displayName: '母号',
+          mode: 'shared_pool',
+          reserveFloorPct: { gemini: 20, thirdParty: 20 },
+          offlinePolicy: { mode: 'grace_strict', graceMinutes: 10 },
+          snapshot: {
+            gemini: { weeklyRemainingFraction: 1.0, weeklyResetTime: gReset1, fiveHourRemainingFraction: 1.0 },
+            thirdParty: { weeklyRemainingFraction: 1.0, weeklyResetTime: tReset1, fiveHourRemainingFraction: 1.0 },
+          },
+        },
+      });
+      assert.equal(initRes.status, 201);
+      const { masterToken, masterMemberId } = initRes.data;
+
+      // Duplicate init -> 409
+      const dupInit = await api(mock.url, '/api/families/init', {
+        method: 'POST',
+        body: { familyId: 'fam_e2e' },
+      });
+      assert.equal(dupInit.status, 409);
+
+      // Master creates invite
+      const invRes = await api(mock.url, '/api/families/fam_e2e/invites', {
+        method: 'POST',
+        token: masterToken,
+        body: { label: '成员A', geminiWeeklyLimitPct: 24, thirdPartyWeeklyLimitPct: 50, maxUses: 2 },
+      });
+      assert.equal(invRes.status, 201);
+      const inviteCode = invRes.data.invite.code;
+
+      // Join Member A and Member B
+      const joinA = await api(mock.url, '/api/families/fam_e2e/join', {
+        method: 'POST',
+        body: { inviteCode, displayName: '成员A' },
+      });
+      const joinB = await api(mock.url, '/api/families/fam_e2e/join', {
+        method: 'POST',
+        body: { inviteCode, displayName: '成员B' },
+      });
+      assert.equal(joinA.status, 201);
+      assert.equal(joinB.status, 201);
+      const tokenA = joinA.data.memberToken;
+      const memberIdA = joinA.data.memberId;
+      const tokenB = joinB.data.memberToken;
+
+      // Member cannot call master endpoints -> 403
+      const forbid = await api(mock.url, '/api/families/fam_e2e/policy', {
+        method: 'PATCH',
+        token: tokenA,
+        body: { mode: 'individual' },
+      });
+      assert.equal(forbid.status, 403);
+
+      // Single active member attribution: Member A turn + drop 1.00 -> 0.90 = 10%
+      const repA1 = await api(mock.url, '/api/families/fam_e2e/report', {
+        method: 'POST',
+        token: tokenA,
+        body: {
+          events: [{ turnId: 't-a-1', bucket: 'gemini', model: 'gemini-4-neon', inputTokens: 1000, cacheReadTokens: 0, outputTokens: 250, costUnits: 2000 }],
+          snapshot: { gemini: { weeklyRemainingFraction: 0.90, weeklyResetTime: gReset1 } },
+        },
+      });
+      assert.equal(repA1.status, 200);
+      assert.equal(repA1.data.memberState.usage.gemini.attributedUsedPct, 10);
+
+      // Concurrent 2-member attribution: A=3000, B=1000, drop 0.90 -> 0.70 (20%) => A +15% (=25%), B +5% (=5%)
+      await api(mock.url, '/api/families/fam_e2e/report', {
+        method: 'POST',
+        token: tokenA,
+        body: { events: [{ turnId: 't-a-2', bucket: 'gemini', costUnits: 3000, inputTokens: 1500, outputTokens: 100 }] },
+      });
+      await api(mock.url, '/api/families/fam_e2e/report', {
+        method: 'POST',
+        token: tokenB,
+        body: {
+          events: [{ turnId: 't-b-1', bucket: 'gemini', costUnits: 1000, inputTokens: 500, outputTokens: 50 }],
+          snapshot: { gemini: { weeklyRemainingFraction: 0.70, weeklyResetTime: gReset1 } },
+        },
+      });
+      // Also record some thirdParty usage on A so we can test independent bucket rollover
+      await api(mock.url, '/api/families/fam_e2e/report', {
+        method: 'POST',
+        token: tokenA,
+        body: {
+          events: [{ turnId: 't-a-3p', bucket: 'thirdParty', costUnits: 500, inputTokens: 300, outputTokens: 50 }],
+          snapshot: { thirdParty: { weeklyRemainingFraction: 0.85, weeklyResetTime: tReset1 } },
+        },
+      });
+
+      const masterState1 = await api(mock.url, '/api/families/fam_e2e/state', { token: masterToken });
+      const viewA1 = masterState1.data.members.find((m) => m.memberId === memberIdA);
+      const viewB1 = masterState1.data.members.find((m) => m.memberId === joinB.data.memberId);
+      assert.equal(viewA1.usage.gemini.attributedUsedPct, 25);
+      assert.equal(viewB1.usage.gemini.attributedUsedPct, 5);
+      assert.equal(viewA1.usage.thirdParty.attributedUsedPct, 15);
+
+      // Unattributed pool drop: 0.70 -> 0.65 (5%) with zero pending
+      await api(mock.url, '/api/families/fam_e2e/report', {
+        method: 'POST',
+        token: masterToken,
+        body: { snapshot: { gemini: { weeklyRemainingFraction: 0.65, weeklyResetTime: gReset1 } } },
+      });
+      const masterState2 = await api(mock.url, '/api/families/fam_e2e/state', { token: masterToken });
+      assert.equal(masterState2.data.poolState.gemini.unattributedUsedPct, 5);
+      assert.ok(masterState2.data.anomalies.length >= 1, 'Expected unattributed drop anomaly');
+
+      // 5. Real Hook Subprocess Tests with Member A (Gemini 25% >= limit 24%; 3P 15% < limit 50%)
+      const memberDataDir = path.join(tmpRoot, 'member-a-data');
+      const masterDataDir = path.join(tmpRoot, 'master-data');
+      fs.mkdirSync(memberDataDir, { recursive: true });
+      fs.mkdirSync(masterDataDir, { recursive: true });
+
+      // 5a. Unconfigured hook -> {}
+      const unconfHook = await runHook('PreInvocation', { conversationId: 'c0', invocationNum: 0, modelName: 'gemini-4-neon' }, memberDataDir);
+      assert.deepEqual(unconfHook.parsed, {});
+
+      // Write Member A config
+      fs.writeFileSync(path.join(memberDataDir, 'config.json'), JSON.stringify({
+        role: 'member',
+        workerUrl: mock.url,
+        familyId: 'fam_e2e',
+        memberId: memberIdA,
+        displayName: '成员A',
+        token: tokenA,
+        configuredAt: new Date().toISOString(),
+      }));
+      fs.writeFileSync(path.join(masterDataDir, 'config.json'), JSON.stringify({
+        role: 'master',
+        workerUrl: mock.url,
+        familyId: 'fam_e2e',
+        memberId: masterMemberId,
+        displayName: '母号',
+        token: masterToken,
+        configuredAt: new Date().toISOString(),
+      }));
+
+      // 5b. Member A over Gemini limit -> strictly terminated with valid protojson
+      const blockG = await runHook('PreInvocation', { conversationId: 'c1', invocationNum: 0, modelName: 'gemini-4-neon' }, memberDataDir);
+      assertStrictPreInvocationSchema(blockG.parsed);
+      assert.equal(blockG.parsed.terminationBehavior, 'terminate');
+      assert.ok(blockG.parsed.injectSteps[0].errorMessage.userMessage.includes('Gemini'));
+
+      // 5c. Member A with Claude model (3P still under limit 50%) -> allowed!
+      const allow3p = await runHook('PreInvocation', { conversationId: 'c2', invocationNum: 0, modelName: 'claude-sonnet-5.5' }, memberDataDir);
+      assertStrictPreInvocationSchema(allow3p.parsed);
+      assert.deepEqual(allow3p.parsed, {});
+
+      // 5d. PreToolUse denies run_command when blocked on cached decision, exempts own plugin tool
+      await runHook('PreInvocation', { conversationId: 'c3', invocationNum: 0, modelName: 'gemini-4-neon' }, memberDataDir);
+      const denyTool = await runHook('PreToolUse', { toolCall: { name: 'run_command', args: { CommandLine: 'echo hi' } } }, memberDataDir);
+      assert.equal(denyTool.parsed.decision, 'deny');
+      const allowSelf = await runHook('PreToolUse', { toolCall: { name: 'call_mcp_tool', args: { ServerName: 'family-quota-guard_quota', ToolName: 'quota_status' } } }, memberDataDir);
+      assert.deepEqual(allowSelf.parsed, {});
+
+      // 5e. Pause & Resume
+      await api(mock.url, `/api/families/fam_e2e/members/${memberIdA}`, {
+        method: 'PATCH',
+        token: masterToken,
+        body: { paused: true, geminiWeeklyLimitPct: 80 },
+      });
+      // Force stale sync timestamp so hook refreshes from server
+      const stPause = JSON.parse(fs.readFileSync(path.join(memberDataDir, 'state.json'), 'utf8'));
+      stPause.lastSuccessfulSyncAt = new Date(Date.now() - 60_000).toISOString();
+      fs.writeFileSync(path.join(memberDataDir, 'state.json'), JSON.stringify(stPause));
+
+      const blockPaused = await runHook('PreInvocation', { conversationId: 'c4', invocationNum: 0, modelName: 'claude-sonnet-5.5' }, memberDataDir);
+      assert.equal(blockPaused.parsed.terminationBehavior, 'terminate');
+      assert.ok(blockPaused.parsed.injectSteps[0].errorMessage.userMessage.includes('暂停'));
+
+      await api(mock.url, `/api/families/fam_e2e/members/${memberIdA}`, {
+        method: 'PATCH',
+        token: masterToken,
+        body: { paused: false },
+      });
+      stPause.lastSuccessfulSyncAt = new Date(Date.now() - 60_000).toISOString();
+      fs.writeFileSync(path.join(memberDataDir, 'state.json'), JSON.stringify(stPause));
+      const allowResumed = await runHook('PreInvocation', { conversationId: 'c5', invocationNum: 0, modelName: 'gemini-4-neon' }, memberDataDir);
+      assert.deepEqual(allowResumed.parsed, {});
+
+      // 5f. Reserve Floor breached (pool drops to 18% <= floor 20%): Member blocked, Master allowed!
+      await api(mock.url, '/api/families/fam_e2e/report', {
+        method: 'POST',
+        token: masterToken,
+        body: {
+          events: [{ turnId: 't-m-1', bucket: 'gemini', costUnits: 5000, inputTokens: 1000, outputTokens: 200 }],
+          snapshot: { gemini: { weeklyRemainingFraction: 0.18, weeklyResetTime: gReset1 } },
+        },
+      });
+      const stFloor = JSON.parse(fs.readFileSync(path.join(memberDataDir, 'state.json'), 'utf8'));
+      stFloor.lastSuccessfulSyncAt = new Date(Date.now() - 60_000).toISOString();
+      fs.writeFileSync(path.join(memberDataDir, 'state.json'), JSON.stringify(stFloor));
+      const blockFloor = await runHook('PreInvocation', { conversationId: 'c6', invocationNum: 0, modelName: 'gemini-4-neon' }, memberDataDir);
+      assert.equal(blockFloor.parsed.terminationBehavior, 'terminate');
+      assert.ok(blockFloor.parsed.injectSteps[0].errorMessage.userMessage.includes('预留底线'));
+      const allowMaster = await runHook('PreInvocation', { conversationId: 'c7', invocationNum: 0, modelName: 'gemini-4-neon' }, masterDataDir);
+      assert.deepEqual(allowMaster.parsed, {});
+
+      // Independent bucket weekly rollover: advance ONLY Gemini resetTime
+      const gReset2 = '2027-01-07T00:00:00Z';
+      const rolloverRes = await api(mock.url, '/api/families/fam_e2e/report', {
+        method: 'POST',
+        token: masterToken,
+        body: { snapshot: { gemini: { weeklyRemainingFraction: 0.99, weeklyResetTime: gReset2 } } },
+      });
+      assert.deepEqual(rolloverRes.data.rollovers, ['gemini']);
+      const afterRollover = await api(mock.url, '/api/families/fam_e2e/state', { token: masterToken });
+      const viewA2 = afterRollover.data.members.find((m) => m.memberId === memberIdA);
+      assert.equal(viewA2.usage.gemini.attributedUsedPct, 0, 'Gemini should reset');
+      assert.equal(viewA2.usage.thirdParty.attributedUsedPct, 15, '3P should stay preserved!');
+      assert.equal(afterRollover.data.history.length, 1);
+
+      // Individual mode test
+      await api(mock.url, '/api/families/fam_e2e/policy', {
+        method: 'PATCH',
+        token: masterToken,
+        body: { mode: 'individual' },
+      });
+      await api(mock.url, `/api/families/fam_e2e/members/${memberIdA}`, {
+        method: 'PATCH',
+        token: masterToken,
+        body: { geminiWeeklyLimitPct: 50 },
+      });
+      const indRep = await api(mock.url, '/api/families/fam_e2e/report', {
+        method: 'POST',
+        token: tokenA,
+        body: { snapshot: { gemini: { weeklyRemainingFraction: 0.40, weeklyResetTime: gReset2 } } },
+      });
+      assert.equal(indRep.data.memberState.usage.gemini.usedPct, 60);
+      assert.equal(indRep.data.allowed, false);
+
+      // Switch back to shared_pool & generous limit for offline grace + PostInvocation tests
+      await api(mock.url, '/api/families/fam_e2e/policy', {
+        method: 'PATCH',
+        token: masterToken,
+        body: { mode: 'shared_pool', offlinePolicy: { mode: 'grace_strict', graceMinutes: 10 } },
+      });
+      await api(mock.url, `/api/families/fam_e2e/members/${memberIdA}`, {
+        method: 'PATCH',
+        token: masterToken,
+        body: { geminiWeeklyLimitPct: 80, resetUsage: true },
+      });
+      // Refresh member cache online once
+      const stReset = JSON.parse(fs.readFileSync(path.join(memberDataDir, 'state.json'), 'utf8'));
+      stReset.lastSuccessfulSyncAt = new Date(Date.now() - 60_000).toISOString();
+      fs.writeFileSync(path.join(memberDataDir, 'state.json'), JSON.stringify(stReset));
+      const okOnline = await runHook('PreInvocation', { conversationId: 'c8', invocationNum: 0, modelName: 'gemini-4-neon' }, memberDataDir);
+      assert.deepEqual(okOnline.parsed, {});
+
+      logPass('4. Worker E2E: auth, 100%/proportional attribution, anomaly, rollover, individual mode');
+
+      // 5g. Stop mock server to test offline grace vs expired strict block + PostInvocation outbox queueing
+      const portUrl = mock.url;
+      await mock.close();
+
+      // Within 10-min grace (lastSuccessfulSyncAt = 2 min ago) -> allowed + one-time warning!
+      const stOff1 = JSON.parse(fs.readFileSync(path.join(memberDataDir, 'state.json'), 'utf8'));
+      stOff1.lastSuccessfulSyncAt = new Date(Date.now() - 2 * 60_000).toISOString();
+      fs.writeFileSync(path.join(memberDataDir, 'state.json'), JSON.stringify(stOff1));
+      const graceWarn = await runHook('PreInvocation', { conversationId: 'c-grace', invocationNum: 0, modelName: 'gemini-4-neon' }, memberDataDir);
+      assertStrictPreInvocationSchema(graceWarn.parsed);
+      assert.ok(graceWarn.parsed.injectSteps?.[0]?.systemMessage?.metadata?.user_markdown?.includes('离线宽限'));
+      // Repeated call in same conversation is debounced -> {}
+      const graceDebounced = await runHook('PreInvocation', { conversationId: 'c-grace', invocationNum: 0, modelName: 'gemini-4-neon' }, memberDataDir);
+      assert.deepEqual(graceDebounced.parsed, {});
+
+      // PostInvocation parses fixture transcript.jsonl without double-counting and queues to outbox.jsonl
+      const fixtureTranscript = path.join(tmpRoot, 'transcript.jsonl');
+      fs.writeFileSync(fixtureTranscript, [
+        JSON.stringify({ step_index: 1, source: 'MODEL', model: 'gemini-4-neon', input_tokens: 1000, cache_read_tokens: 200, output_tokens: 300, created_at: new Date().toISOString() }),
+        JSON.stringify({ step_index: 2, source: 'MODEL', model: 'gemini-4-neon', input_tokens: 500, cache_read_tokens: 0, output_tokens: 100, created_at: new Date().toISOString() }),
+      ].join('\n') + '\n');
+      await runHook('PostInvocation', { conversationId: 'c-tx', transcriptPath: fixtureTranscript, modelName: 'gemini-4-neon' }, memberDataDir);
+      const outbox1 = readOutbox(memberDataDir);
+      assert.equal(outbox1.length, 1, 'Expected 1 aggregated turn event in outbox');
+      // Calling PostInvocation again with unchanged transcript must NOT double-count
+      await runHook('PostInvocation', { conversationId: 'c-tx', transcriptPath: fixtureTranscript, modelName: 'gemini-4-neon' }, memberDataDir);
+      const outbox2 = readOutbox(memberDataDir);
+      assert.equal(outbox2.length, 1, 'Repeated PostInvocation must not duplicate transcript events');
+
+      // Offline grace expired (11 min ago) -> strictly terminated + PreToolUse deny!
+      const stOff2 = JSON.parse(fs.readFileSync(path.join(memberDataDir, 'state.json'), 'utf8'));
+      stOff2.lastSuccessfulSyncAt = new Date(Date.now() - 11 * 60_000).toISOString();
+      fs.writeFileSync(path.join(memberDataDir, 'state.json'), JSON.stringify(stOff2));
+      const graceExpired = await runHook('PreInvocation', { conversationId: 'c-exp', invocationNum: 0, modelName: 'gemini-4-neon' }, memberDataDir);
+      assertStrictPreInvocationSchema(graceExpired.parsed);
+      assert.equal(graceExpired.parsed.terminationBehavior, 'terminate');
+      assert.ok(graceExpired.parsed.injectSteps[0].errorMessage.userMessage.includes('离线超过宽限期'));
+      const toolDenyExpired = await runHook('PreToolUse', { toolCall: { name: 'run_command' } }, memberDataDir);
+      assert.equal(toolDenyExpired.parsed.decision, 'deny');
+
+      // Verify idempotency of outbox event format via a fresh controller
+      const recheckStorage = new MemoryStorage();
+      const recheckCtrl = new FamilyGroupController(recheckStorage, {});
+      const rInit = await recheckCtrl.fetch(new Request('http://local/api/families/init', {
+        method: 'POST',
+        body: JSON.stringify({ familyId: 'fam_idem' }),
+      })).then((r) => r.json());
+      const r1 = await recheckCtrl.fetch(new Request('http://local/api/families/fam_idem/report', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${rInit.masterToken}` },
+        body: JSON.stringify({ events: outbox2 }),
+      })).then((r) => r.json());
+      const r2 = await recheckCtrl.fetch(new Request('http://local/api/families/fam_idem/report', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${rInit.masterToken}` },
+        body: JSON.stringify({ events: outbox2 }),
+      })).then((r) => r.json());
+      assert.equal(r1.acceptedTurnIds.length, 1);
+      assert.equal(r2.duplicateTurnIds.length, 1);
+      assert.ok(portUrl.startsWith('http://127.0.0.1:'));
+
+      logPass('5. Hook subprocess contract: block/allow, reserve floor, pause/resume, offline grace/expire, PreToolUse exempt, PostInvocation dedup');
+    } catch (e) {
+      try { await mock.close(); } catch {}
+      throw e;
+    }
+
+    // 6. MCP Server stdio smoke test
+    const mcpDataDir = path.join(tmpRoot, 'mcp-data');
+    fs.mkdirSync(mcpDataDir, { recursive: true });
+    await runMcpSmokeTest(mcpDataDir);
+
+    // 7. Regression tests for pre-join transcript leak, bounded pending estimate, and 0%-drop pending clear
+    const regTxPath = path.join(tmpRoot, 'reg-transcript.jsonl');
+    const configuredAtMs = Date.parse('2026-12-24T14:23:00Z');
+    fs.writeFileSync(regTxPath, [
+      JSON.stringify({ step_index: 1, source: 'MODEL', model: 'gemini-4-neon', input_tokens: 5000000, cache_read_tokens: 10000000, output_tokens: 500000, created_at: '2026-12-24T14:00:00Z' }),
+      JSON.stringify({ step_index: 2, source: 'MODEL', model: 'gemini-4-neon', input_tokens: 4000000, cache_read_tokens: 8000000, output_tokens: 400000, created_at: '2026-12-24T14:24:00Z' }),
+      JSON.stringify({ step_index: 3, source: 'MODEL', model: 'gemini-4-neon', input_tokens: 1000, cache_read_tokens: 0, output_tokens: 200, created_at: '2026-12-24T14:25:00Z' }),
+    ].join('\n') + '\n');
+    const regExtracted = extractNewTranscriptEvents({
+      transcriptPath: regTxPath,
+      conversationId: 'c-reg',
+      modelFallback: 'gemini-4-neon',
+      minTimestampMs: configuredAtMs,
+      initialNumSteps: 3, // skips step_index 1 & 2 (<= 2)
+    });
+    assert.equal(regExtracted.events.length, 1, 'Expected only step_index 3 after initialNumSteps=3');
+    assert.equal(regExtracted.events[0].inputTokens, 1000);
+    // Also verify timestamp filter even without initialNumSteps
+    const regTsOnly = extractNewTranscriptEvents({
+      transcriptPath: regTxPath,
+      conversationId: 'c-reg-ts',
+      modelFallback: 'gemini-4-neon',
+      minTimestampMs: configuredAtMs,
+    });
+    assert.equal(regTsOnly.events.length, 1);
+    assert.equal(regTsOnly.events[0].inputTokens, 4001000, 'Pre-join step 1 (14:00) must be skipped by minTimestampMs');
+
+    const regStorage = new MemoryStorage();
+    const regCtrl = new FamilyGroupController(regStorage, {});
+    const regInit = await regCtrl.fetch(new Request('http://local/api/families/init', {
+      method: 'POST',
+      body: JSON.stringify({
+        familyId: 'fam_reg',
+        snapshot: {
+          gemini: { weeklyRemainingFraction: 0.97, weeklyResetTime: '2026-12-31T13:23:26Z' },
+          thirdParty: { weeklyRemainingFraction: 1.0, weeklyResetTime: '2026-12-26T09:02:47Z' },
+        },
+      }),
+    })).then((r) => r.json());
+    const regInv = await regCtrl.fetch(new Request('http://local/api/families/fam_reg/invites', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${regInit.masterToken}` },
+      body: JSON.stringify({ geminiWeeklyLimitPct: 60, thirdPartyWeeklyLimitPct: 50 }),
+    })).then((r) => r.json());
+    const regJoin = await regCtrl.fetch(new Request('http://local/api/families/fam_reg/join', {
+      method: 'POST',
+      body: JSON.stringify({ inviteCode: regInv.invite.code, displayName: '新成员' }),
+    })).then((r) => r.json());
+
+    // Pre-joinedAt event must be accepted (turnId acked) without adding tokens or pendingCostUnits
+    const preJoinTs = new Date(Date.now() - 3600_000).toISOString();
+    const preJoinRep = await regCtrl.fetch(new Request('http://local/api/families/fam_reg/report', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${regJoin.memberToken}` },
+      body: JSON.stringify({
+        events: [{ turnId: 'old-turn-1', bucket: 'gemini', inputTokens: 80000000, outputTokens: 10000000, costUnits: 441000000, timestamp: preJoinTs }],
+      }),
+    })).then((r) => r.json());
+    assert.deepEqual(preJoinRep.acceptedTurnIds, ['old-turn-1']);
+    assert.equal(preJoinRep.memberState.usage.gemini.tokens.input, 0);
+    assert.equal(preJoinRep.memberState.usage.gemini.pendingCostUnits, 0);
+
+    // Huge post-join uncalibrated pendingCostUnits MUST stay capped (<= 1.0%) and NOT block 60% cap
+    const hugeRep = await regCtrl.fetch(new Request('http://local/api/families/fam_reg/report', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${regJoin.memberToken}` },
+      body: JSON.stringify({
+        events: [{ turnId: 'huge-turn-1', bucket: 'gemini', inputTokens: 50000000, outputTokens: 10000000, costUnits: 500000000, timestamp: new Date().toISOString() }],
+      }),
+    })).then((r) => r.json());
+    assert.ok(hugeRep.memberState.usage.gemini.usedPct <= 1.0, `Expected capped <= 1.0%, got ${hugeRep.memberState.usage.gemini.usedPct}`);
+    assert.equal(hugeRep.allowed, true);
+
+    // Fresh 0%-drop snapshot clears stale pendingCostUnits back to 0
+    const zeroDropRep = await regCtrl.fetch(new Request('http://local/api/families/fam_reg/report', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${regJoin.memberToken}` },
+      body: JSON.stringify({
+        snapshot: { gemini: { weeklyRemainingFraction: 0.97, weeklyResetTime: '2026-12-31T13:23:26Z' } },
+      }),
+    })).then((r) => r.json());
+    assert.equal(zeroDropRep.memberState.usage.gemini.pendingCostUnits, 0);
+    assert.equal(zeroDropRep.memberState.usage.gemini.usedPct, 0);
+
+    // Bonus/gift reset tests (unchanged reset_time) + storage pruning test
+    const bonusResetTimeG = '2026-12-31T13:23:26Z';
+    const bonusResetTime3p = '2026-12-26T09:02:47Z';
+    const bStorage = new MemoryStorage();
+    const bCtrl = new FamilyGroupController(bStorage, {});
+    const bInit = await bCtrl.fetch(new Request('http://local/api/families/init', {
+      method: 'POST',
+      body: JSON.stringify({
+        familyId: 'fam_bonus',
+        snapshot: {
+          gemini: { weeklyRemainingFraction: 1.0, weeklyResetTime: bonusResetTimeG },
+          thirdParty: { weeklyRemainingFraction: 1.0, weeklyResetTime: bonusResetTime3p },
+        },
+      }),
+    })).then((r) => r.json());
+    const bInv = await bCtrl.fetch(new Request('http://local/api/families/fam_bonus/invites', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${bInit.masterToken}` },
+      body: JSON.stringify({ geminiWeeklyLimitPct: 60, thirdPartyWeeklyLimitPct: 50, maxUses: 2 }),
+    })).then((r) => r.json());
+    const bJoinA = await bCtrl.fetch(new Request('http://local/api/families/fam_bonus/join', {
+      method: 'POST',
+      body: JSON.stringify({ inviteCode: bInv.invite.code, displayName: '成员A' }),
+    })).then((r) => r.json());
+    const bJoinB = await bCtrl.fetch(new Request('http://local/api/families/fam_bonus/join', {
+      method: 'POST',
+      body: JSON.stringify({ inviteCode: bInv.invite.code, displayName: '成员B' }),
+    })).then((r) => r.json());
+
+    // Record usage: A=3% Gemini + 10% 3P, B=1% Gemini (pool Gemini=0.96, 3P=0.90)
+    await bCtrl.fetch(new Request('http://local/api/families/fam_bonus/report', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${bJoinA.memberToken}` },
+      body: JSON.stringify({ events: [
+        { turnId: 'bg-a1', bucket: 'gemini', inputTokens: 1000, outputTokens: 100, costUnits: 3000, timestamp: new Date().toISOString() },
+        { turnId: 'bt-a1', bucket: 'thirdParty', inputTokens: 500, outputTokens: 100, costUnits: 1000, timestamp: new Date().toISOString() },
+      ] }),
+    }));
+    await bCtrl.fetch(new Request('http://local/api/families/fam_bonus/report', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${bJoinB.memberToken}` },
+      body: JSON.stringify({
+        events: [{ turnId: 'bg-b1', bucket: 'gemini', inputTokens: 500, outputTokens: 50, costUnits: 1000, timestamp: new Date().toISOString() }],
+        snapshot: {
+          gemini: { weeklyRemainingFraction: 0.96, weeklyResetTime: bonusResetTimeG },
+          thirdParty: { weeklyRemainingFraction: 0.90, weeklyResetTime: bonusResetTime3p },
+        },
+      }),
+    }));
+
+    // Tiny upward jitter (0.96 -> 0.965) must NOT trigger bonus reset
+    const jitterRep = await bCtrl.fetch(new Request('http://local/api/families/fam_bonus/report', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${bInit.masterToken}` },
+      body: JSON.stringify({ snapshot: { gemini: { weeklyRemainingFraction: 0.965, weeklyResetTime: bonusResetTimeG } } }),
+    })).then((r) => r.json());
+    assert.deepEqual(jitterRep.rollovers, [], 'Minor upward jitter must not reset members');
+
+    // Case A: Bonus reset restoring back to 100% with UNCHANGED reset_time -> resets ALL members' Gemini only
+    const bonusFullRep = await bCtrl.fetch(new Request('http://local/api/families/fam_bonus/report', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${bInit.masterToken}` },
+      body: JSON.stringify({ snapshot: { gemini: { weeklyRemainingFraction: 1.0, weeklyResetTime: bonusResetTimeG } } }),
+    })).then((r) => r.json());
+    assert.deepEqual(bonusFullRep.rollovers, ['gemini']);
+    const bState1 = await bCtrl.fetch(new Request('http://local/api/families/fam_bonus/state', {
+      headers: { authorization: `Bearer ${bInit.masterToken}` },
+    })).then((r) => r.json());
+    const bA1 = bState1.members.find((m) => m.memberId === bJoinA.memberId);
+    const bB1 = bState1.members.find((m) => m.memberId === bJoinB.memberId);
+    assert.equal(bA1.usage.gemini.attributedUsedPct, 0);
+    assert.equal(bA1.usage.gemini.tokens.input, 0);
+    assert.equal(bB1.usage.gemini.attributedUsedPct, 0);
+    assert.equal(bA1.usage.thirdParty.attributedUsedPct, 10, '3P must stay untouched during Gemini bonus reset');
+    assert.equal(bState1.history[0].reason, 'bonus_reset');
+
+    // Case B: Mid-cycle +10% jump (0.70 -> 0.80) with unchanged reset_time -> resets ALL members
+    await bCtrl.fetch(new Request('http://local/api/families/fam_bonus/report', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${bJoinA.memberToken}` },
+      body: JSON.stringify({
+        events: [{ turnId: 'bg-a2', bucket: 'gemini', inputTokens: 2000, outputTokens: 200, costUnits: 5000, timestamp: new Date().toISOString() }],
+        snapshot: { gemini: { weeklyRemainingFraction: 0.70, weeklyResetTime: bonusResetTimeG } },
+      }),
+    }));
+    const bonusJumpRep = await bCtrl.fetch(new Request('http://local/api/families/fam_bonus/report', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${bInit.masterToken}` },
+      body: JSON.stringify({ snapshot: { gemini: { weeklyRemainingFraction: 0.80, weeklyResetTime: bonusResetTimeG } } }),
+    })).then((r) => r.json());
+    assert.deepEqual(bonusJumpRep.rollovers, ['gemini']);
+    const bState2 = await bCtrl.fetch(new Request('http://local/api/families/fam_bonus/state', {
+      headers: { authorization: `Bearer ${bInit.masterToken}` },
+    })).then((r) => r.json());
+    assert.equal(bState2.members.find((m) => m.memberId === bJoinA.memberId).usage.gemini.attributedUsedPct, 0);
+    assert.equal(bState2.history[0].reason, 'bonus_reset');
+
+    // Storage pruning: insert 40 revoked/expired invites -> capped to <= 30 & compact JSON (< 50 KB)
+    const rawState = await bStorage.get('family_state_v1');
+    for (let i = 0; i < 40; i++) {
+      rawState.invites[`INV-OLD-${String(i).padStart(2, '0')}`] = {
+        code: `INV-OLD-${String(i).padStart(2, '0')}`,
+        label: `old-${i}`,
+        limits: { gemini: 20, thirdParty: 20 },
+        maxUses: 1,
+        usedCount: 0,
+        revoked: true,
+        createdAt: new Date(Date.now() - i * 3600_000).toISOString(),
+        expiresAt: new Date(Date.now() - 86400_000).toISOString(),
+      };
+    }
+    await bStorage.put('family_state_v1', rawState);
+    await bCtrl.fetch(new Request('http://local/api/families/fam_bonus/heartbeat', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${bInit.masterToken}` },
+      body: JSON.stringify({ status: 'active' }),
+    }));
+    const prunedState = await bStorage.get('family_state_v1');
+    const inviteCount = Object.keys(prunedState.invites).length;
+    const stateBytes = Buffer.byteLength(JSON.stringify(prunedState), 'utf8');
+    assert.ok(inviteCount <= 30, `Expected invites <= 30 after pruning, got ${inviteCount}`);
+    assert.ok(stateBytes < 50 * 1024, `Expected compact state < 50 KB, got ${stateBytes}`);
+
+    assert.ok(compareSemver('1.1.0', '1.0.1') > 0);
+    assert.ok(compareSemver('1.0.1', '1.0.1') === 0);
+    assert.ok(compareSemver('1.0.9', '1.0.10') < 0);
+    assert.ok(compareSemver('v2.0.0', '1.9.9') > 0);
+
+    logPass('7. Regression tests: pre-join filter, bounded pending cap, 0%-drop clear, bonus reset, storage pruning, semver');
+
+    // 8. Syntax check Cloudflare Worker entrypoint via node --check
+    for (const rel of ['cloudflare-worker/src/attribution.js', 'cloudflare-worker/src/core.js', 'cloudflare-worker/src/familyDO.js', 'cloudflare-worker/src/index.js']) {
+      execFileSync(process.execPath, ['--check', path.join(PLUGIN_ROOT, rel)]);
+    }
+    logPass('8. Cloudflare Worker ESM syntax check passed');
+
+    console.log('\nALL VERIFICATION CHECKS PASSED!');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+}
+
+main().catch((err) => {
+  console.error('\nVERIFICATION FAILED:', err);
+  process.exit(1);
+});
