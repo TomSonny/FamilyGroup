@@ -4,7 +4,7 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 
-const app = new App({ name: 'Family Quota Guard', version: '1.1.0' }, {});
+const app = new App({ name: 'Family Quota Guard', version: '1.2.0' }, {});
 
 const uiState = {
   data: null,
@@ -16,6 +16,13 @@ const uiState = {
   confirmActionKey: null,
   lastCreatedInvite: null,
   draftMember: {},
+  arbitrate: {
+    open: false,
+    bucket: 'gemini',
+    amountInput: '',
+    selectedMemberIds: null,
+    note: '',
+  },
 };
 
 const root = document.getElementById('app');
@@ -161,7 +168,7 @@ async function refreshState() {
   }
 }
 
-function renderPoolCard(title, poolBucket, mode) {
+function renderPoolCard(title, poolBucket, mode, opts = {}) {
   const b = poolBucket || {};
   const rem = typeof b.remainingPct === 'number' ? b.remainingPct : null;
   const used = typeof b.usedPct === 'number' ? b.usedPct : null;
@@ -169,6 +176,9 @@ function renderPoolCard(title, poolBucket, mode) {
   const usedWidth = used !== null ? Math.min(100, Math.max(0, used)) : 0;
   const floorMarkerLeft = Math.min(100, Math.max(0, 100 - floor));
   const fiveH = typeof b.fiveHourRemainingPct === 'number' ? b.fiveHourRemainingPct : null;
+  const unattr = Number(b.unattributedUsedPct || 0);
+  const bucketKey = opts.bucketKey || '';
+  const isThisArbOpen = uiState.arbitrate.open && uiState.arbitrate.bucket === bucketKey;
 
   const fillCls = rem !== null && floor > 0 && rem <= floor ? 'danger' : (used !== null ? barClass(used) : '');
 
@@ -189,9 +199,211 @@ function renderPoolCard(title, poolBucket, mode) {
         <div class="fqg-bar-fill ${fillCls}" style="width:${usedWidth}%"></div>
         ${mode === 'shared_pool' && floor > 0 ? `<div class="fqg-bar-marker" style="left:${floorMarkerLeft}%"></div>` : ''}
       </div>
-      <div class="fqg-row-meta">
+      <div class="fqg-row-meta" style="align-items:center;">
         <span>${mode === 'shared_pool' ? `母号预留底线：${fmtPct(floor)}` : '独立额度模式'}</span>
-        <span>${b.unattributedUsedPct > 0 ? `无归因：${fmtPct(b.unattributedUsedPct)}` : `已校准 ${b.calibratedSamples || 0} 次`}</span>
+        ${unattr > 0 ? `
+          <span class="fqg-actions" style="gap:6px;">
+            <span class="fqg-unattr-chip">未归因：${fmtPct(unattr)}</span>
+            ${opts.isMaster && mode === 'shared_pool' && bucketKey ? `
+              <button class="fqg-btn small warn" data-action="open-arbitrate" data-bucket="${esc(bucketKey)}" data-toggle="1" ${uiState.busy ? 'disabled' : ''}>${isThisArbOpen ? '收起仲裁' : '仲裁平摊'}</button>
+            ` : ''}
+          </span>
+        ` : `<span>已校准 ${b.calibratedSamples || 0} 次</span>`}
+      </div>
+    </div>
+  `;
+}
+
+function getArbitrateResolvedState(data) {
+  const bucket = uiState.arbitrate.bucket === 'thirdParty' ? 'thirdParty' : 'gemini';
+  const availPct = Number(data?.poolState?.[bucket]?.unattributedUsedPct || 0);
+  const availableCenti = Math.max(0, Math.round(availPct * 100));
+  const members = data?.members || [];
+  const liveIds = new Set(members.map((m) => m.memberId));
+  const rawSelected = Array.isArray(uiState.arbitrate.selectedMemberIds)
+    ? uiState.arbitrate.selectedMemberIds
+    : members.map((m) => m.memberId);
+  const selectedIds = rawSelected.filter((id) => liveIds.has(id));
+  const selectedSet = new Set(selectedIds);
+  const selectedMembers = members.filter((m) => selectedSet.has(m.memberId));
+
+  const amountStr = String(uiState.arbitrate.amountInput ?? '').trim();
+  const parsedAmount = amountStr === '' ? availPct : Number(amountStr);
+  const requestedCenti = Number.isFinite(parsedAmount) && parsedAmount > 0 ? Math.round(parsedAmount * 100) : 0;
+  let errorMsg = '';
+  if (availableCenti <= 0) {
+    errorMsg = '当前额度桶没有可仲裁的未归因额度。';
+  } else if (amountStr !== '' && (!Number.isFinite(parsedAmount) || parsedAmount <= 0)) {
+    errorMsg = '请输入大于 0 的仲裁额度百分比。';
+  } else if (requestedCenti <= 0) {
+    errorMsg = '仲裁额度不能小于 0.01%。';
+  } else if (requestedCenti > availableCenti) {
+    errorMsg = `超出当前未归因总额（${fmtPct(availableCenti / 100)}）。`;
+  } else if (selectedMembers.length === 0) {
+    errorMsg = '请至少选择 1 位家庭组成员参与平摊。';
+  }
+
+  const sharesById = new Map();
+  if (!errorMsg && selectedMembers.length > 0) {
+    const baseCenti = Math.floor(requestedCenti / selectedMembers.length);
+    const remCenti = requestedCenti - baseCenti * selectedMembers.length;
+    for (let i = 0; i < selectedMembers.length; i++) {
+      const m = selectedMembers[i];
+      sharesById.set(m.memberId, (baseCenti + (i < remCenti ? 1 : 0)) / 100);
+    }
+  }
+
+  const remainingPct = errorMsg ? availPct : Math.max(0, availableCenti - requestedCenti) / 100;
+  const distributedPct = errorMsg ? 0 : requestedCenti / 100;
+  const perMemberHint = !errorMsg && selectedMembers.length > 0 ? distributedPct / selectedMembers.length : 0;
+
+  return {
+    bucket,
+    bucketLabel: bucket === 'thirdParty' ? 'Claude / GPT 3P' : 'Gemini',
+    availPct,
+    availableCenti,
+    members,
+    selectedIds,
+    selectedSet,
+    selectedMembers,
+    distributedPct,
+    remainingPct,
+    perMemberHint,
+    sharesById,
+    errorMsg,
+  };
+}
+
+function openArbitratePanel(bucket, data) {
+  const b = bucket === 'thirdParty' ? 'thirdParty' : 'gemini';
+  const avail = Math.round(Number(data?.poolState?.[b]?.unattributedUsedPct || 0) * 100) / 100;
+  uiState.arbitrate = {
+    open: true,
+    bucket: b,
+    amountInput: avail > 0 ? String(avail) : '',
+    selectedMemberIds: (data?.members || []).map((m) => m.memberId),
+    note: '',
+  };
+  uiState.error = '';
+}
+
+function buildArbPreviewHtml(arb) {
+  if (arb.errorMsg) {
+    return `<span class="fqg-muted" style="color:var(--fg-danger);">${esc(arb.errorMsg)}</span>`;
+  }
+  return `预览：将 <strong>${esc(arb.bucketLabel)}</strong> 的 <strong>${arb.distributedPct.toFixed(2).replace(/\.?0+$/, '')}%</strong> 未归因额度平摊给 <strong>${arb.selectedMembers.length}</strong> 位成员（人均约 <strong>+${arb.perMemberHint.toFixed(2)}%</strong>），仲裁后剩余未归因 <strong>${arb.remainingPct.toFixed(2)}%</strong>。`;
+}
+
+function syncArbitratePreview() {
+  if (!uiState.data || !uiState.arbitrate.open) return;
+  const arb = getArbitrateResolvedState(uiState.data);
+  const previewEl = document.getElementById('arb-preview');
+  if (previewEl) {
+    previewEl.innerHTML = buildArbPreviewHtml(arb);
+  }
+  const submitBtn = document.getElementById('arb-submit');
+  if (submitBtn) {
+    submitBtn.disabled = Boolean(uiState.busy || arb.errorMsg);
+  }
+  const items = root.querySelectorAll('.fqg-arb-member-preview');
+  for (const el of items) {
+    const id = el.dataset.memberId;
+    const m = arb.members.find((x) => x.memberId === id);
+    if (!m) continue;
+    const share = arb.sharesById.get(id);
+    if (share === undefined) {
+      el.textContent = '未参与';
+      el.className = 'fqg-arb-member-preview fqg-muted';
+      continue;
+    }
+    const curUsed = Number(m.usage?.[arb.bucket]?.usedPct || 0);
+    const lim = m.limits?.[arb.bucket];
+    const nextUsed = Math.min(100, curUsed + share);
+    const willBlock = typeof lim === 'number' && Number.isFinite(lim) && nextUsed >= lim;
+    el.textContent = `+${share.toFixed(2)}% → ${nextUsed.toFixed(1)}%${willBlock ? ' (达上限)' : ''}`;
+    el.className = `fqg-arb-member-preview ${willBlock ? 'warn-danger' : 'warn-ok'}`;
+  }
+}
+
+function renderArbitrationPanel(data) {
+  const arb = getArbitrateResolvedState(data);
+  const gUnattr = Number(data?.poolState?.gemini?.unattributedUsedPct || 0);
+  const tUnattr = Number(data?.poolState?.thirdParty?.unattributedUsedPct || 0);
+
+  return `
+    <div class="fqg-card fqg-arb-card">
+      <div class="fqg-card-head">
+        <div>
+          <h3 class="fqg-card-title">仲裁未归因额度（手动平摊）</h3>
+          <div class="fqg-muted">将共享池中无法自动归因的消耗，由管理员手动平均分摊给所选家庭组成员，并同步计入其已用占比与阈值判定。</div>
+        </div>
+        <button class="fqg-btn small" data-action="close-arbitrate" ${uiState.busy ? 'disabled' : ''}>关闭</button>
+      </div>
+
+      <div class="fqg-form-grid">
+        <div class="fqg-field">
+          <label>额度桶</label>
+          <select id="arb-bucket" class="fqg-select">
+            <option value="gemini" ${arb.bucket === 'gemini' ? 'selected' : ''}>Gemini 周额度（未归因 ${fmtPct(gUnattr)}）</option>
+            <option value="thirdParty" ${arb.bucket === 'thirdParty' ? 'selected' : ''}>Claude / GPT 3P（未归因 ${fmtPct(tUnattr)}）</option>
+          </select>
+        </div>
+        <div class="fqg-field">
+          <label>本次平摊额度 (%)</label>
+          <div style="display:flex;gap:6px;">
+            <input id="arb-amount" type="number" min="0.01" max="${arb.availPct || 100}" step="0.01" class="fqg-input" value="${esc(uiState.arbitrate.amountInput)}" placeholder="输入百分比" />
+            <button class="fqg-btn small" data-action="arb-fill-all" ${uiState.busy || arb.availPct <= 0 ? 'disabled' : ''} style="white-space:nowrap;">全部 (${fmtPct(arb.availPct)})</button>
+          </div>
+        </div>
+        <div class="fqg-field" style="grid-column: 1 / -1;">
+          <label>仲裁备注（可选，记入审计日志）</label>
+          <input id="arb-note" class="fqg-input" maxlength="120" value="${esc(uiState.arbitrate.note)}" placeholder="例如：网页端或离线消耗，全员平摊" />
+        </div>
+      </div>
+
+      <div class="fqg-split" style="margin-bottom:8px;">
+        <span style="font-size:12px;font-weight:600;color:var(--fg-2);">选择参与平摊的成员（${arb.selectedIds.length}/${arb.members.length}）</span>
+        <div class="fqg-actions">
+          <button class="fqg-btn small" data-action="arb-preset" data-preset="all">全部成员</button>
+          <button class="fqg-btn small" data-action="arb-preset" data-preset="members">仅子成员</button>
+          <button class="fqg-btn small" data-action="arb-preset" data-preset="active">排除已暂停</button>
+        </div>
+      </div>
+
+      <div class="fqg-arb-members">
+        ${arb.members.map((m) => {
+          const checked = arb.selectedSet.has(m.memberId);
+          const curUsed = Number(m.usage?.[arb.bucket]?.usedPct || 0);
+          const lim = m.limits?.[arb.bucket];
+          const share = arb.sharesById.get(m.memberId);
+          const nextUsed = share !== undefined ? Math.min(100, curUsed + share) : curUsed;
+          const willBlock = share !== undefined && typeof lim === 'number' && Number.isFinite(lim) && nextUsed >= lim;
+          return `
+            <label class="fqg-arb-member ${checked ? 'selected' : ''}">
+              <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+                <input type="checkbox" class="fqg-arb-member-check" value="${esc(m.memberId)}" ${checked ? 'checked' : ''} />
+                <span style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(m.displayName)}</span>
+                ${m.role === 'master' ? '<span class="fqg-badge info">母号</span>' : '<span class="fqg-badge">成员</span>'}
+                ${m.paused ? '<span class="fqg-badge danger">已暂停</span>' : ''}
+              </div>
+              <div style="display:flex;justify-content:space-between;gap:8px;font-size:11px;margin-top:4px;">
+                <span class="fqg-muted">当前 ${fmtPct(curUsed)} / ${fmtLimit(lim)}</span>
+                <span class="fqg-arb-member-preview ${share === undefined ? 'fqg-muted' : (willBlock ? 'warn-danger' : 'warn-ok')}" data-member-id="${esc(m.memberId)}">
+                  ${share === undefined ? '未参与' : `+${share.toFixed(2)}% → ${nextUsed.toFixed(1)}%${willBlock ? ' (达上限)' : ''}`}
+                </span>
+              </div>
+            </label>
+          `;
+        }).join('')}
+      </div>
+
+      <div id="arb-preview" class="fqg-arb-preview">${buildArbPreviewHtml(arb)}</div>
+
+      <div class="fqg-actions" style="justify-content:flex-end;">
+        <button class="fqg-btn small" data-action="close-arbitrate" ${uiState.busy ? 'disabled' : ''}>取消</button>
+        <button id="arb-submit" class="fqg-btn primary" data-action="submit-arbitrate" ${uiState.busy || arb.errorMsg ? 'disabled' : ''}>
+          ${uiState.busy ? '仲裁执行中...' : '确认仲裁平摊'}
+        </button>
       </div>
     </div>
   `;
@@ -225,7 +437,7 @@ function renderSetupView() {
         </div>
       </div>
       <div class="fqg-actions">
-        <span class="fqg-badge">${esc(fmtVersion(uiState.data?.pluginVersion || '1.1.0'))}</span>
+        <span class="fqg-badge">${esc(fmtVersion(uiState.data?.pluginVersion || '1.2.0'))}</span>
         <button class="fqg-btn small" data-action="check-update" ${uiState.busy ? 'disabled' : ''}>检查更新</button>
         <span class="fqg-badge warn">未配置</span>
       </div>
@@ -364,7 +576,7 @@ function renderMemberRow(m, policy, masterVersion) {
       <div class="fqg-member-bars">
         <div>
           <div class="fqg-row-meta">
-            <span>Gemini 周用量：<strong>${fmtPct(g.usedPct || 0)}</strong> / ${fmtLimit(gLim)}</span>
+            <span>Gemini 周用量：<strong>${fmtPct(g.usedPct || 0)}</strong> / ${fmtLimit(gLim)}${(g.arbitratedUsedPct || 0) > 0 ? ` <span class="fqg-arb-tag" title="其中包含管理员手动仲裁平摊的未归因额度">含仲裁 ${fmtPct(g.arbitratedUsedPct)}</span>` : ''}</span>
             <span class="fqg-muted">${fmtTokens(gTokens)} tok</span>
           </div>
           <div class="fqg-bar-wrap">
@@ -373,7 +585,7 @@ function renderMemberRow(m, policy, masterVersion) {
         </div>
         <div>
           <div class="fqg-row-meta">
-            <span>Claude/GPT 3P：<strong>${fmtPct(t.usedPct || 0)}</strong> / ${fmtLimit(tLim)}</span>
+            <span>Claude/GPT 3P：<strong>${fmtPct(t.usedPct || 0)}</strong> / ${fmtLimit(tLim)}${(t.arbitratedUsedPct || 0) > 0 ? ` <span class="fqg-arb-tag" title="其中包含管理员手动仲裁平摊的未归因额度">含仲裁 ${fmtPct(t.arbitratedUsedPct)}</span>` : ''}</span>
             <span class="fqg-muted">${fmtTokens(tTokens)} tok</span>
           </div>
           <div class="fqg-bar-wrap">
@@ -529,12 +741,23 @@ function renderMasterPolicy(data) {
       <div class="fqg-card" style="margin-bottom:12px;">
         <h3 class="fqg-card-title" style="margin-bottom:8px;">异常告警 (${anomalies.length})</h3>
         <div class="fqg-list">
-          ${anomalies.slice(0, 10).map((a) => `
-            <div class="fqg-list-item" style="border-color:var(--bd-warning);">
-              <div>${esc(a.message)}</div>
-              <div class="fqg-muted">${esc(fmtTime(a.timestamp))} · 检测端：${esc(a.detectedBy || '系统')}</div>
-            </div>
-          `).join('')}
+          ${anomalies.slice(0, 10).map((a) => {
+            const canArb = !a.resolvedAt && a.type === 'unattributed_drop' && p.mode === 'shared_pool' && Number(data.poolState?.[a.bucket]?.unattributedUsedPct || 0) > 0;
+            return `
+              <div class="fqg-list-item" style="border-color:${a.resolvedAt ? 'var(--bd-success)' : 'var(--bd-warning)'};">
+                <div class="fqg-split">
+                  <div style="flex:1;min-width:180px;">${esc(a.message)}</div>
+                  <div class="fqg-actions">
+                    ${a.resolvedAt ? '<span class="fqg-badge ok">已仲裁处理</span>' : ''}
+                    ${canArb ? `<button class="fqg-btn small warn" data-action="open-arbitrate" data-bucket="${esc(a.bucket)}">去仲裁</button>` : ''}
+                  </div>
+                </div>
+                <div class="fqg-muted" style="margin-top:4px;">
+                  ${esc(fmtTime(a.timestamp))} · 检测端：${esc(a.detectedBy || '系统')}${a.resolvedAt ? ` · 处理人：${esc(a.resolvedBy || '母号')} (${esc(fmtTime(a.resolvedAt))})` : ''}
+                </div>
+              </div>
+            `;
+          }).join('')}
         </div>
       </div>
     ` : ''}
@@ -579,7 +802,8 @@ function renderMasterView(data) {
   const pool = data.poolState || {};
   const members = data.members || [];
   const anomalies = data.anomalies || [];
-  const recentAnom = anomalies[0];
+  const recentAnom = anomalies.find((a) => !a.resolvedAt);
+  const canArbRecent = recentAnom && recentAnom.type === 'unattributed_drop' && p.mode === 'shared_pool' && Number(pool[recentAnom.bucket]?.unattributedUsedPct || 0) > 0;
   const offlineAlertMembers = members.filter((m) => m.role !== 'master' && m.lastSeenAt && (Date.now() - Date.parse(m.lastSeenAt)) > 15 * 60000);
   const disconnectKey = 'disconnect';
 
@@ -593,7 +817,7 @@ function renderMasterView(data) {
         </div>
       </div>
       <div class="fqg-actions">
-        <span class="fqg-badge">${esc(fmtVersion(data.pluginVersion || '1.1.0'))}</span>
+        <span class="fqg-badge">${esc(fmtVersion(data.pluginVersion || '1.2.0'))}</span>
         <button class="fqg-btn small" data-action="check-update" ${uiState.busy ? 'disabled' : ''}>检查更新</button>
         <span class="fqg-badge info">母号管理</span>
         <span class="fqg-badge">${p.mode === 'individual' ? '独立额度' : '共享周额度池'}</span>
@@ -605,13 +829,22 @@ function renderMasterView(data) {
     ${renderUpdateBanner(data)}
     ${uiState.error ? `<div class="fqg-banner danger">${esc(uiState.error)}</div>` : ''}
     ${data.syncMeta?.lastSyncError ? `<div class="fqg-banner">同步警告：${esc(data.syncMeta.lastSyncError)}</div>` : ''}
-    ${recentAnom ? `<div class="fqg-banner">⚠️ 最新异常：${esc(recentAnom.message)}</div>` : ''}
+    ${recentAnom ? `
+      <div class="fqg-banner">
+        <div class="fqg-split">
+          <span>⚠️ 最新异常：${esc(recentAnom.message)}</span>
+          ${canArbRecent ? `<button class="fqg-btn small warn" data-action="open-arbitrate" data-bucket="${esc(recentAnom.bucket)}">仲裁平摊</button>` : ''}
+        </div>
+      </div>
+    ` : ''}
     ${offlineAlertMembers.length > 0 ? `<div class="fqg-banner">有 ${offlineAlertMembers.length} 位成员超过 15 分钟未上报心跳：${offlineAlertMembers.map((m) => esc(m.displayName)).join('、')}</div>` : ''}
 
     <div class="fqg-grid">
-      ${renderPoolCard('Gemini 周额度池', pool.gemini, p.mode)}
-      ${renderPoolCard('Claude / GPT 3P 周额度池', pool.thirdParty, p.mode)}
+      ${renderPoolCard('Gemini 周额度池', pool.gemini, p.mode, { bucketKey: 'gemini', isMaster: true })}
+      ${renderPoolCard('Claude / GPT 3P 周额度池', pool.thirdParty, p.mode, { bucketKey: 'thirdParty', isMaster: true })}
     </div>
+
+    ${p.mode === 'shared_pool' && uiState.arbitrate.open ? renderArbitrationPanel(data) : ''}
 
     <div class="fqg-tabs">
       <button class="fqg-tab ${uiState.masterTab === 'members' ? 'active' : ''}" data-action="master-tab" data-tab="members">成员管控 (${members.length})</button>
@@ -658,7 +891,7 @@ function renderMemberView(data) {
         </div>
       </div>
       <div class="fqg-actions">
-        <span class="fqg-badge">${esc(fmtVersion(data.pluginVersion || '1.1.0'))}</span>
+        <span class="fqg-badge">${esc(fmtVersion(data.pluginVersion || '1.2.0'))}</span>
         <button class="fqg-btn small" data-action="check-update" ${uiState.busy ? 'disabled' : ''}>检查更新</button>
         ${statusBadge}
         <button class="fqg-btn small primary" data-action="sync-now" ${uiState.busy ? 'disabled' : ''}>${uiState.busy ? '同步中...' : '立即同步'}</button>
@@ -685,7 +918,7 @@ function renderMemberView(data) {
           <span>重置：${esc(fmtCountdown(pool.gemini?.cycleResetTime))}</span>
           <span>共享池剩余：${fmtPct(pool.gemini?.remainingPct)}（底线 ${fmtPct(pool.gemini?.reserveFloorPct)}）</span>
         </div>
-        <div class="fqg-muted" style="margin-top:4px;">本周 Token：${fmtTokens((g.tokens?.input || 0) + (g.tokens?.output || 0))} · 对话轮次：${g.tokens?.turns || 0}</div>
+        <div class="fqg-muted" style="margin-top:4px;">本周 Token：${fmtTokens((g.tokens?.input || 0) + (g.tokens?.output || 0))} · 对话轮次：${g.tokens?.turns || 0}${(g.arbitratedUsedPct || 0) > 0 ? ` · 含仲裁平摊：${fmtPct(g.arbitratedUsedPct)}` : ''}</div>
       </div>
 
       <div class="fqg-card">
@@ -701,7 +934,7 @@ function renderMemberView(data) {
           <span>重置：${esc(fmtCountdown(pool.thirdParty?.cycleResetTime))}</span>
           <span>共享池剩余：${fmtPct(pool.thirdParty?.remainingPct)}（底线 ${fmtPct(pool.thirdParty?.reserveFloorPct)}）</span>
         </div>
-        <div class="fqg-muted" style="margin-top:4px;">本周 Token：${fmtTokens((t.tokens?.input || 0) + (t.tokens?.output || 0))} · 对话轮次：${t.tokens?.turns || 0}</div>
+        <div class="fqg-muted" style="margin-top:4px;">本周 Token：${fmtTokens((t.tokens?.input || 0) + (t.tokens?.output || 0))} · 对话轮次：${t.tokens?.turns || 0}${(t.arbitratedUsedPct || 0) > 0 ? ` · 含仲裁平摊：${fmtPct(t.arbitratedUsedPct)}` : ''}</div>
       </div>
     </div>
   `;
@@ -851,6 +1084,55 @@ root.addEventListener('click', async (ev) => {
       const st = await callAppTool('quota_app_apply_update', { force: false });
       const res = st?.lastUpdateResult;
       showToast(res?.message || '热更新完成');
+    } else if (action === 'open-arbitrate') {
+      const bucket = btn.dataset.bucket === 'thirdParty' ? 'thirdParty' : 'gemini';
+      if (btn.dataset.toggle === '1' && uiState.arbitrate.open && uiState.arbitrate.bucket === bucket) {
+        uiState.arbitrate.open = false;
+      } else {
+        openArbitratePanel(bucket, uiState.data);
+      }
+      render();
+    } else if (action === 'close-arbitrate') {
+      uiState.arbitrate.open = false;
+      render();
+    } else if (action === 'arb-fill-all') {
+      const bucket = uiState.arbitrate.bucket === 'thirdParty' ? 'thirdParty' : 'gemini';
+      const avail = Math.round(Number(uiState.data?.poolState?.[bucket]?.unattributedUsedPct || 0) * 100) / 100;
+      uiState.arbitrate.amountInput = avail > 0 ? String(avail) : '';
+      render();
+    } else if (action === 'arb-preset') {
+      const preset = btn.dataset.preset;
+      const members = uiState.data?.members || [];
+      if (preset === 'members') {
+        uiState.arbitrate.selectedMemberIds = members.filter((m) => m.role !== 'master').map((m) => m.memberId);
+      } else if (preset === 'active') {
+        uiState.arbitrate.selectedMemberIds = members.filter((m) => !m.paused).map((m) => m.memberId);
+      } else {
+        uiState.arbitrate.selectedMemberIds = members.map((m) => m.memberId);
+      }
+      render();
+    } else if (action === 'submit-arbitrate') {
+      const arb = getArbitrateResolvedState(uiState.data);
+      if (arb.errorMsg) {
+        showToast(arb.errorMsg, true);
+        return;
+      }
+      const res = await callAppTool('quota_app_arbitrate', {
+        bucket: arb.bucket,
+        amountPct: arb.distributedPct,
+        memberIds: arb.selectedIds,
+        note: String(uiState.arbitrate.note || '').trim() || undefined,
+      });
+      const last = res?.lastArbitration;
+      const rem = Number(last?.remainingUnattributedPct ?? 0);
+      if (rem > 0) {
+        uiState.arbitrate.amountInput = String(rem);
+      } else {
+        uiState.arbitrate.open = false;
+        uiState.arbitrate.note = '';
+      }
+      showToast(`已将 ${Number(last?.distributedPct || arb.distributedPct).toFixed(2)}% 平摊给 ${last?.memberCount || arb.selectedIds.length} 位成员${rem > 0 ? `，剩余未归因 ${rem.toFixed(2)}%` : ''}`);
+      render();
     } else if (action === 'disconnect') {
       if (uiState.confirmActionKey !== 'disconnect') {
         uiState.confirmActionKey = 'disconnect';
@@ -863,6 +1145,34 @@ root.addEventListener('click', async (ev) => {
     }
   } catch {
     // toast already shown
+  }
+});
+
+// Preserve keyboard focus during live input edits in the arbitration panel.
+root.addEventListener('input', (ev) => {
+  const el = ev.target;
+  if (!el) return;
+  if (el.id === 'arb-amount') {
+    uiState.arbitrate.amountInput = el.value;
+    syncArbitratePreview();
+  } else if (el.id === 'arb-note') {
+    uiState.arbitrate.note = el.value;
+  }
+});
+
+root.addEventListener('change', (ev) => {
+  const el = ev.target;
+  if (!el) return;
+  if (el.id === 'arb-bucket') {
+    const b = el.value === 'thirdParty' ? 'thirdParty' : 'gemini';
+    const avail = Math.round(Number(uiState.data?.poolState?.[b]?.unattributedUsedPct || 0) * 100) / 100;
+    uiState.arbitrate.bucket = b;
+    uiState.arbitrate.amountInput = avail > 0 ? String(avail) : '';
+    render();
+  } else if (el.classList?.contains('fqg-arb-member-check')) {
+    const checkedIds = Array.from(root.querySelectorAll('.fqg-arb-member-check:checked')).map((input) => input.value);
+    uiState.arbitrate.selectedMemberIds = checkedIds;
+    render();
   }
 });
 

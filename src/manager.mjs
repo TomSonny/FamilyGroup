@@ -115,6 +115,7 @@ export class QuotaManager {
           }))
         : undefined,
       anomaliesCount: fullStatus.anomalies?.length || 0,
+      unresolvedAnomaliesCount: (fullStatus.anomalies || []).filter((a) => !a.resolvedAt).length,
       latestAnomalies: fullStatus.anomalies?.slice(0, 3),
       updateMeta: fullStatus.updateMeta || null,
       syncMeta: fullStatus.syncMeta,
@@ -361,6 +362,32 @@ export class QuotaManager {
     applyServerStateSnapshot(state, res.state);
     saveState(this.dataDir, state);
     return this.getLocalStatus();
+  }
+
+  async arbitrateUnattributed({ bucket, amountPct, memberIds, includeMaster, note } = {}) {
+    const config = loadConfig(this.dataDir);
+    this._requireMaster(config);
+    const client = createSyncClient(config);
+    const payload = { bucket };
+    if (amountPct !== undefined && amountPct !== null && amountPct !== '') {
+      payload.amountPct = amountPct;
+    }
+    if (Array.isArray(memberIds)) {
+      payload.memberIds = memberIds;
+    } else if (includeMaster !== undefined) {
+      payload.includeMaster = Boolean(includeMaster);
+    }
+    if (note !== undefined && String(note).trim() !== '') {
+      payload.note = String(note).trim().slice(0, 120);
+    }
+    const res = await client.arbitrate(payload);
+    const state = loadState(this.dataDir);
+    applyServerStateSnapshot(state, res.state);
+    saveState(this.dataDir, state);
+    return {
+      arbitration: res.arbitration,
+      status: this.getLocalStatus(),
+    };
   }
 
   async getAudit() {

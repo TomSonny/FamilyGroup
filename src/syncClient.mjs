@@ -155,6 +155,14 @@ export function createSyncClient(config = {}) {
         timeoutMs,
       });
     },
+    arbitrate(payload, timeoutMs = 6000) {
+      return requestJson(`${baseUrl()}/api/families/${fid()}/arbitrate`, {
+        method: 'POST',
+        token: token(),
+        body: payload,
+        timeoutMs,
+      });
+    },
     getAudit(timeoutMs = 6000) {
       return requestJson(`${baseUrl()}/api/families/${fid()}/audit`, {
         method: 'GET',

@@ -52,6 +52,7 @@ export function roundPct(val) {
 export function createEmptyBucketStats() {
   return {
     attributedUsedPct: 0,
+    arbitratedUsedPct: 0,
     pendingCostUnits: 0,
     ownRemainingFraction: null,
     ownResetTime: null,
@@ -184,6 +185,7 @@ export function rolloverBucketCycle(state, bucket, { newRemainingFraction, newRe
       displayName: m.displayName,
       role: m.role,
       attributedUsedPct: roundPct(mb.attributedUsedPct || 0),
+      arbitratedUsedPct: roundPct(mb.arbitratedUsedPct || 0),
       pendingCostUnits: Math.round(mb.pendingCostUnits || 0),
       tokens: { ...mb.tokens },
     };
@@ -439,6 +441,222 @@ export function formatResetTime(iso) {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return String(iso);
   return d.toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
+}
+
+export function parseStrictBucket(input) {
+  const s = String(input ?? '').trim().toLowerCase();
+  if (s === 'gemini') return 'gemini';
+  if (s === 'thirdparty' || s === 'third_party' || s === '3p') return 'thirdParty';
+  return null;
+}
+
+function fmtTrimPct(val) {
+  return Number(val).toFixed(2).replace(/\.?0+$/, '');
+}
+
+/**
+ * Manually arbitrate unattributed shared-pool quota and distribute it evenly across target members.
+ * Uses integer centi-percent (0.01%) arithmetic to guarantee exact conservation.
+ */
+export function arbitrateUnattributedQuota(
+  state,
+  caller,
+  { bucket, amountPct, memberIds, includeMaster = true, note = '', nowIso } = {}
+) {
+  if ((state.policy?.mode || 'shared_pool') !== 'shared_pool') {
+    return {
+      ok: false,
+      status: 400,
+      code: 'ARBITRATION_SHARED_POOL_ONLY',
+      error: '仅共享家庭周额度池模式（shared_pool）支持未归因额度仲裁平摊。',
+    };
+  }
+
+  const targetBucket = parseStrictBucket(bucket);
+  if (!targetBucket) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_BUCKET',
+      error: '请指定有效的额度桶（gemini 或 thirdParty）。',
+    };
+  }
+
+  const poolBucket = state.pool?.[targetBucket];
+  const availableCenti = Math.max(0, Math.round(Number(poolBucket?.unattributedUsedPct || 0) * 100));
+  if (availableCenti <= 0) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'NO_UNATTRIBUTED_QUOTA',
+      error: `${BUCKET_LABELS[targetBucket]} 当前没有可仲裁的未归因额度。`,
+    };
+  }
+
+  let requestedCenti;
+  if (amountPct === undefined || amountPct === null || amountPct === '') {
+    requestedCenti = availableCenti;
+  } else {
+    const n = Number(amountPct);
+    if (!Number.isFinite(n) || n <= 0) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'INVALID_AMOUNT',
+        error: '仲裁额度必须为大于 0 的有效数值。',
+      };
+    }
+    const roundedCenti = Math.round(n * 100);
+    if (roundedCenti <= 0) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'INVALID_AMOUNT',
+        error: '仲裁额度不能小于 0.01%。',
+      };
+    }
+    if (roundedCenti > availableCenti) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'AMOUNT_EXCEEDS_UNATTRIBUTED',
+        error: `仲裁额度（${fmtTrimPct(roundedCenti / 100)}%）超过当前未归因总额（${fmtTrimPct(availableCenti / 100)}%）。`,
+      };
+    }
+    requestedCenti = roundedCenti;
+  }
+
+  let targets;
+  if (memberIds !== undefined && memberIds !== null) {
+    if (!Array.isArray(memberIds)) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'INVALID_MEMBER_IDS',
+        error: 'memberIds 必须为成员 ID 数组。',
+      };
+    }
+    const seen = new Set();
+    const uniqueIds = [];
+    for (const raw of memberIds) {
+      const id = String(raw ?? '').trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      uniqueIds.push(id);
+    }
+    if (uniqueIds.length === 0) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'NO_TARGET_MEMBERS',
+        error: '请至少选择 1 位家庭组成员参与平摊。',
+      };
+    }
+    for (const id of uniqueIds) {
+      if (!state.members?.[id]) {
+        return {
+          ok: false,
+          status: 404,
+          code: 'MEMBER_NOT_FOUND',
+          error: `未找到指定成员：${id}`,
+        };
+      }
+    }
+    targets = uniqueIds.map((id) => state.members[id]);
+  } else {
+    const allMembers = Object.values(state.members || {});
+    const useIncludeMaster = includeMaster === undefined ? true : Boolean(includeMaster);
+    targets = useIncludeMaster ? allMembers : allMembers.filter((m) => m.role !== 'master');
+    if (targets.length === 0) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'NO_TARGET_MEMBERS',
+        error: '当前没有可参与平摊的家庭组成员。',
+      };
+    }
+  }
+
+  const count = targets.length;
+  const baseCenti = Math.floor(requestedCenti / count);
+  const remCenti = requestedCenti - baseCenti * count;
+  const allocations = [];
+
+  for (let i = 0; i < count; i++) {
+    const m = targets[i];
+    const shareCenti = baseCenti + (i < remCenti ? 1 : 0);
+    const sharePct = shareCenti / 100;
+    if (!m.buckets) m.buckets = {};
+    if (!m.buckets[targetBucket]) {
+      m.buckets[targetBucket] = createEmptyBucketStats();
+    }
+    const mb = m.buckets[targetBucket];
+    const beforePct = roundPct(mb.attributedUsedPct || 0);
+    const afterPct = clampPct(beforePct + sharePct);
+    mb.attributedUsedPct = afterPct;
+    mb.arbitratedUsedPct = clampPct((mb.arbitratedUsedPct || 0) + sharePct);
+    allocations.push({
+      memberId: m.memberId,
+      displayName: m.displayName,
+      role: m.role,
+      sharePct,
+      beforePct,
+      afterPct,
+    });
+  }
+
+  const distributedPct = requestedCenti / 100;
+  const prevUnattributedPct = availableCenti / 100;
+  const remainingCenti = Math.max(0, availableCenti - requestedCenti);
+  poolBucket.unattributedUsedPct = remainingCenti / 100;
+
+  const effectiveNowIso = nowIso || new Date().toISOString();
+  let resolvedAnomalies = 0;
+  if (remainingCenti === 0 && Array.isArray(state.anomalies)) {
+    for (const a of state.anomalies) {
+      if (a?.type === 'unattributed_drop' && a.bucket === targetBucket && !a.resolvedAt) {
+        a.resolvedAt = effectiveNowIso;
+        a.resolvedBy = caller.displayName || caller.memberId;
+        a.resolution = 'arbitrated';
+        resolvedAnomalies += 1;
+      }
+    }
+  }
+
+  const cleanNote = String(note || '').trim().slice(0, 120);
+  const allocSummary = allocations.map((a) => `${a.displayName}+${a.sharePct.toFixed(2)}%`).join('、');
+  pushCapped(
+    state.events,
+    {
+      id: `evt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      type: 'quota_arbitrated',
+      bucket: targetBucket,
+      memberId: caller.memberId,
+      amountPct: distributedPct,
+      previousUnattributedPct: prevUnattributedPct,
+      remainingUnattributedPct: poolBucket.unattributedUsedPct,
+      allocations,
+      note: cleanNote,
+      message: `母号「${caller.displayName}」仲裁平摊 ${BUCKET_LABELS[targetBucket]} 未归因额度 ${distributedPct.toFixed(2)}% 给 ${allocations.length} 位成员（${allocSummary}），剩余未归因 ${poolBucket.unattributedUsedPct.toFixed(2)}%${cleanNote ? `；备注：${cleanNote}` : ''}。`,
+      timestamp: effectiveNowIso,
+    },
+    100
+  );
+
+  return {
+    ok: true,
+    arbitration: {
+      bucket: targetBucket,
+      distributedPct,
+      previousUnattributedPct: prevUnattributedPct,
+      remainingUnattributedPct: poolBucket.unattributedUsedPct,
+      memberCount: allocations.length,
+      allocations,
+      resolvedAnomalies,
+      note: cleanNote,
+      timestamp: effectiveNowIso,
+    },
+  };
 }
 
 export function evaluateMemberDecision(state, member, { modelName, bucket, nowIso, offlinePendingByBucket } = {}) {

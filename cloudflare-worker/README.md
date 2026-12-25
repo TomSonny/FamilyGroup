@@ -40,4 +40,4 @@
 - `POST /api/families/:familyId/authorize`（模型调用前实时鉴权）
 - `POST /api/families/:familyId/report`（上报 turn Token 记录与 `agy usage --json` 快照）
 - `POST /api/families/:familyId/heartbeat`（心跳）
-- 母号专用：`POST/DELETE /invites`、`PATCH/DELETE /members/:memberId`、`PATCH /policy`、`GET /audit`
+- 母号专用：`POST/DELETE /invites`、`PATCH/DELETE /members/:memberId`、`PATCH /policy`、`POST /arbitrate`（未归因额度仲裁平摊）、`GET /audit`

@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { FamilyGroupController } from '../cloudflare-worker/src/core.js';
+import { QuotaManager } from '../src/manager.mjs';
 import { collectAgyUsage } from '../src/usageCollector.mjs';
 import { encodeJoinToken, decodeJoinToken, readOutbox } from '../src/config.mjs';
 import { extractNewTranscriptEvents } from '../src/transcriptParser.mjs';
@@ -195,9 +196,11 @@ async function runMcpSmokeTest(dataDir) {
     const toolNames = toolsRes.tools.map((t) => t.name);
     assert.ok(toolNames.includes('quota_open_dashboard'), 'missing quota_open_dashboard');
     assert.ok(toolNames.includes('quota_status'), 'missing quota_status');
+    assert.ok(toolNames.includes('quota_arbitrate_unattributed'), 'missing quota_arbitrate_unattributed');
     assert.ok(toolNames.includes('quota_check_update'), 'missing quota_check_update');
     assert.ok(toolNames.includes('quota_hot_update'), 'missing quota_hot_update');
     assert.ok(toolNames.includes('quota_app_get_state'), 'missing quota_app_get_state');
+    assert.ok(toolNames.includes('quota_app_arbitrate'), 'missing quota_app_arbitrate');
     assert.ok(toolNames.includes('quota_app_check_update'), 'missing quota_app_check_update');
     assert.ok(toolNames.includes('quota_app_apply_update'), 'missing quota_app_apply_update');
     const dashTool = toolsRes.tools.find((t) => t.name === 'quota_open_dashboard');
@@ -235,6 +238,12 @@ async function main() {
     assert.ok(sizeBytes > 5000 && sizeBytes < 500 * 1024, `Unexpected dist/dashboard.html size: ${sizeBytes}`);
     assert.ok(!html.includes('/*__INLINE_CSS__*/'), 'Unreplaced CSS placeholder');
     assert.ok(!html.includes('/*__INLINE_JS__*/'), 'Unreplaced JS placeholder');
+    assert.ok(html.includes('quota_app_arbitrate'), 'dist/dashboard.html missing quota_app_arbitrate');
+    assert.ok(html.includes('open-arbitrate'), 'dist/dashboard.html missing open-arbitrate action');
+    assert.ok(
+      html.includes('仲裁平摊') || html.includes('\\u4EF2\\u88C1\\u5E73\\u644A'),
+      'dist/dashboard.html missing arbitration button label'
+    );
     logPass(`1. UI bundle built cleanly (${(sizeBytes / 1024).toFixed(1)} KB)`);
 
     // 2. Manifest & config validation
@@ -861,7 +870,7 @@ async function main() {
           repoSlug: 'TomSonny/FamilyGroup',
           repoUrl: 'https://github.com/TomSonny/FamilyGroup',
           branch: 'main',
-          remoteVersion: '1.1.0',
+          remoteVersion: pluginJson.version,
           remoteSha: 'abc1234',
           commitMessage: 'Test relay update',
           viaWorkerProxy: true,
@@ -897,13 +906,13 @@ async function main() {
       const checkInfo = await checkForUpdate({ pluginRoot: fakePlugin, dataDir: fakeData });
       assert.equal(checkInfo.hasUpdate, true);
       assert.equal(checkInfo.source, 'worker_proxy');
-      assert.equal(checkInfo.remoteVersion, '1.1.0');
+      assert.equal(checkInfo.remoteVersion, pluginJson.version);
 
       const applyRes = await applyHotUpdate({ pluginRoot: fakePlugin, dataDir: fakeData, triggerMcpReload: false });
       assert.equal(applyRes.updated, true);
-      assert.equal(applyRes.newVersion, '1.1.0');
+      assert.equal(applyRes.newVersion, pluginJson.version);
       assert.equal(applyRes.depsReinstalled, false);
-      assert.equal(JSON.parse(fs.readFileSync(path.join(fakePlugin, 'plugin.json'), 'utf8')).version, '1.1.0');
+      assert.equal(JSON.parse(fs.readFileSync(path.join(fakePlugin, 'plugin.json'), 'utf8')).version, pluginJson.version);
       assert.ok(fs.existsSync(path.join(fakePlugin, 'dist', 'dashboard.html')));
       assert.equal(fs.readFileSync(path.join(fakePlugin, 'node_modules', 'sentinel.txt'), 'utf8'), 'KEEP_NODE_MODULES');
       assert.equal(JSON.parse(fs.readFileSync(path.join(fakeData, 'config.json'), 'utf8')).token, 'tok_upd');
@@ -912,6 +921,255 @@ async function main() {
     }
 
     logPass('7. Regression tests: pre-join filter, bounded pending cap, 0%-drop clear, bonus reset, storage pruning, semver, worker relay hot-update');
+
+    // 7b. Unattributed quota arbitration tests (Worker API + QuotaManager)
+    const arbMock = await startMockWorkerServer();
+    try {
+      const gR1 = '2026-12-31T00:00:00Z';
+      const tR1 = '2026-12-28T00:00:00Z';
+      const arbInit = await api(arbMock.url, '/api/families/init', {
+        method: 'POST',
+        body: {
+          familyId: 'fam_arb',
+          familyName: '仲裁测试组',
+          displayName: '母号',
+          mode: 'shared_pool',
+          reserveFloorPct: { gemini: 10, thirdParty: 10 },
+          snapshot: {
+            gemini: { weeklyRemainingFraction: 1.0, weeklyResetTime: gR1 },
+            thirdParty: { weeklyRemainingFraction: 1.0, weeklyResetTime: tR1 },
+          },
+        },
+      });
+      assert.equal(arbInit.status, 201);
+      const arbMasterTok = arbInit.data.masterToken;
+      const arbMasterId = arbInit.data.masterMemberId;
+
+      const arbInv = await api(arbMock.url, '/api/families/fam_arb/invites', {
+        method: 'POST',
+        token: arbMasterTok,
+        body: { label: '成员', geminiWeeklyLimitPct: 25, thirdPartyWeeklyLimitPct: 50, maxUses: 2 },
+      });
+      const arbJoinA = await api(arbMock.url, '/api/families/fam_arb/join', {
+        method: 'POST',
+        body: { inviteCode: arbInv.data.invite.code, displayName: '成员A' },
+      });
+      const arbJoinB = await api(arbMock.url, '/api/families/fam_arb/join', {
+        method: 'POST',
+        body: { inviteCode: arbInv.data.invite.code, displayName: '成员B' },
+      });
+      const idA = arbJoinA.data.memberId;
+      const tokA = arbJoinA.data.memberToken;
+      const idB = arbJoinB.data.memberId;
+
+      // Give Member A 24% Gemini usage first, then drop 5% unattributed Gemini and 6% unattributed 3P
+      await api(arbMock.url, '/api/families/fam_arb/report', {
+        method: 'POST',
+        token: tokA,
+        body: {
+          events: [{ turnId: 'arb-t1', bucket: 'gemini', costUnits: 2400, inputTokens: 1000, outputTokens: 100 }],
+          snapshot: { gemini: { weeklyRemainingFraction: 0.76, weeklyResetTime: gR1 } },
+        },
+      });
+      await api(arbMock.url, '/api/families/fam_arb/report', {
+        method: 'POST',
+        token: arbMasterTok,
+        body: {
+          snapshot: {
+            gemini: { weeklyRemainingFraction: 0.71, weeklyResetTime: gR1 },
+            thirdParty: { weeklyRemainingFraction: 0.94, weeklyResetTime: tR1 },
+          },
+        },
+      });
+
+      // 1. Non-master cannot arbitrate
+      const nonMasterArb = await api(arbMock.url, '/api/families/fam_arb/arbitrate', {
+        method: 'POST',
+        token: tokA,
+        body: { bucket: 'gemini' },
+      });
+      assert.equal(nonMasterArb.status, 403);
+      assert.equal(nonMasterArb.data.code, 'MASTER_ONLY');
+
+      // 2. Default full even split of 5% Gemini across 3 members -> [1.67, 1.67, 1.66]
+      const arbG = await api(arbMock.url, '/api/families/fam_arb/arbitrate', {
+        method: 'POST',
+        token: arbMasterTok,
+        body: { bucket: 'gemini', note: '网页端消耗全员平摊' },
+      });
+      assert.equal(arbG.status, 200);
+      assert.equal(arbG.data.arbitration.distributedPct, 5);
+      assert.equal(arbG.data.arbitration.remainingUnattributedPct, 0);
+      assert.equal(arbG.data.arbitration.memberCount, 3);
+      assert.deepEqual(
+        arbG.data.arbitration.allocations.map((a) => a.sharePct),
+        [1.67, 1.67, 1.66]
+      );
+      const sumShares = arbG.data.arbitration.allocations.reduce((s, a) => s + Math.round(a.sharePct * 100), 0);
+      assert.equal(sumShares, 500);
+      assert.equal(arbG.data.state.poolState.gemini.unattributedUsedPct, 0);
+
+      const gMaster = arbG.data.state.members.find((m) => m.memberId === arbMasterId);
+      const gA = arbG.data.state.members.find((m) => m.memberId === idA);
+      const gB = arbG.data.state.members.find((m) => m.memberId === idB);
+      assert.equal(gMaster.usage.gemini.arbitratedUsedPct, 1.67);
+      assert.equal(gA.usage.gemini.arbitratedUsedPct, 1.67);
+      assert.equal(gA.usage.gemini.attributedUsedPct, 25.67);
+      assert.equal(gB.usage.gemini.arbitratedUsedPct, 1.66);
+
+      // Member A (25.67% >= 25%) immediately blocked on authorize
+      const authA = await api(arbMock.url, '/api/families/fam_arb/authorize', {
+        method: 'POST',
+        token: tokA,
+        body: { bucket: 'gemini' },
+      });
+      assert.equal(authA.data.allowed, false);
+      assert.equal(authA.data.code, 'MEMBER_LIMIT_EXCEEDED');
+
+      // Gemini anomaly marked resolved; audit event recorded
+      const gAnom = arbG.data.state.anomalies.find((a) => a.bucket === 'gemini' && a.type === 'unattributed_drop');
+      assert.ok(gAnom?.resolvedAt, 'Gemini unattributed_drop anomaly should be resolved');
+      assert.equal(gAnom.resolution, 'arbitrated');
+      const arbEvt = arbG.data.state.events.find((e) => e.type === 'quota_arbitrated');
+      assert.ok(arbEvt, 'Expected quota_arbitrated audit event');
+      assert.equal(arbEvt.note, '网页端消耗全员平摊');
+      assert.equal(arbEvt.allocations.length, 3);
+
+      // 3. Re-arbitrating 0% -> 400 NO_UNATTRIBUTED_QUOTA
+      const emptyArb = await api(arbMock.url, '/api/families/fam_arb/arbitrate', {
+        method: 'POST',
+        token: arbMasterTok,
+        body: { bucket: 'gemini' },
+      });
+      assert.equal(emptyArb.status, 400);
+      assert.equal(emptyArb.data.code, 'NO_UNATTRIBUTED_QUOTA');
+
+      // 4. Validation errors on 3P (6% unattributed available)
+      const badBucket = await api(arbMock.url, '/api/families/fam_arb/arbitrate', {
+        method: 'POST',
+        token: arbMasterTok,
+        body: { bucket: 'unknown_bucket' },
+      });
+      assert.equal(badBucket.status, 400);
+      assert.equal(badBucket.data.code, 'INVALID_BUCKET');
+
+      const overAmt = await api(arbMock.url, '/api/families/fam_arb/arbitrate', {
+        method: 'POST',
+        token: arbMasterTok,
+        body: { bucket: 'thirdParty', amountPct: 7 },
+      });
+      assert.equal(overAmt.status, 400);
+      assert.equal(overAmt.data.code, 'AMOUNT_EXCEEDS_UNATTRIBUTED');
+
+      const badAmt = await api(arbMock.url, '/api/families/fam_arb/arbitrate', {
+        method: 'POST',
+        token: arbMasterTok,
+        body: { bucket: 'thirdParty', amountPct: -1 },
+      });
+      assert.equal(badAmt.status, 400);
+      assert.equal(badAmt.data.code, 'INVALID_AMOUNT');
+
+      const tinyAmt = await api(arbMock.url, '/api/families/fam_arb/arbitrate', {
+        method: 'POST',
+        token: arbMasterTok,
+        body: { bucket: 'thirdParty', amountPct: 0.001 },
+      });
+      assert.equal(tinyAmt.status, 400);
+      assert.equal(tinyAmt.data.code, 'INVALID_AMOUNT');
+
+      const emptyMembers = await api(arbMock.url, '/api/families/fam_arb/arbitrate', {
+        method: 'POST',
+        token: arbMasterTok,
+        body: { bucket: 'thirdParty', memberIds: [] },
+      });
+      assert.equal(emptyMembers.status, 400);
+      assert.equal(emptyMembers.data.code, 'NO_TARGET_MEMBERS');
+
+      const missingMember = await api(arbMock.url, '/api/families/fam_arb/arbitrate', {
+        method: 'POST',
+        token: arbMasterTok,
+        body: { bucket: 'thirdParty', memberIds: ['mem_missing'] },
+      });
+      assert.equal(missingMember.status, 404);
+      assert.equal(missingMember.data.code, 'MEMBER_NOT_FOUND');
+
+      // 5. Partial arbitration: 2% of 6% 3P with includeMaster: false -> A+1%, B+1%, Master+0%, remaining 4%, anomaly still unresolved
+      const partialArb = await api(arbMock.url, '/api/families/fam_arb/arbitrate', {
+        method: 'POST',
+        token: arbMasterTok,
+        body: { bucket: 'thirdParty', amountPct: 2, includeMaster: false },
+      });
+      assert.equal(partialArb.status, 200);
+      assert.equal(partialArb.data.arbitration.remainingUnattributedPct, 4);
+      assert.equal(partialArb.data.state.members.find((m) => m.memberId === arbMasterId).usage.thirdParty.arbitratedUsedPct, 0);
+      assert.equal(partialArb.data.state.members.find((m) => m.memberId === idA).usage.thirdParty.arbitratedUsedPct, 1);
+      assert.equal(partialArb.data.state.members.find((m) => m.memberId === idB).usage.thirdParty.arbitratedUsedPct, 1);
+      const tAnomMid = partialArb.data.state.anomalies.find((a) => a.bucket === 'thirdParty' && a.type === 'unattributed_drop');
+      assert.ok(!tAnomMid?.resolvedAt, 'Partial arbitration must leave thirdParty anomaly unresolved');
+
+      // 6. QuotaManager.arbitrateUnattributed end-to-end with deduplicated memberIds: [idB, idB] charges B 4% once & resolves anomaly
+      const arbMgrDataDir = path.join(tmpRoot, 'arb-mgr-data');
+      fs.mkdirSync(arbMgrDataDir, { recursive: true });
+      fs.writeFileSync(path.join(arbMgrDataDir, 'config.json'), JSON.stringify({
+        role: 'master',
+        workerUrl: arbMock.url,
+        familyId: 'fam_arb',
+        memberId: arbMasterId,
+        displayName: '母号',
+        token: arbMasterTok,
+        configuredAt: new Date().toISOString(),
+      }));
+      const arbManager = new QuotaManager(arbMgrDataDir);
+      const mgrRes = await arbManager.arbitrateUnattributed({
+        bucket: 'thirdParty',
+        amountPct: 4,
+        memberIds: [idB, idB],
+        note: '指定成员B承担余下4%',
+      });
+      assert.equal(mgrRes.arbitration.memberCount, 1);
+      assert.equal(mgrRes.arbitration.allocations[0].memberId, idB);
+      assert.equal(mgrRes.arbitration.allocations[0].sharePct, 4);
+      assert.equal(mgrRes.status.poolState.thirdParty.unattributedUsedPct, 0);
+      assert.equal(mgrRes.status.members.find((m) => m.memberId === idB).usage.thirdParty.arbitratedUsedPct, 5);
+      assert.equal(arbManager.getSafeSummaryForModel(mgrRes.status).unresolvedAnomaliesCount, 0);
+      const tAnomDone = mgrRes.status.anomalies.find((a) => a.bucket === 'thirdParty' && a.type === 'unattributed_drop');
+      assert.ok(tAnomDone?.resolvedAt, 'Full remaining arbitration must resolve thirdParty anomaly');
+
+      // 7. Individual mode rejects arbitration
+      await api(arbMock.url, '/api/families/fam_arb/policy', {
+        method: 'PATCH',
+        token: arbMasterTok,
+        body: { mode: 'individual' },
+      });
+      const indArb = await api(arbMock.url, '/api/families/fam_arb/arbitrate', {
+        method: 'POST',
+        token: arbMasterTok,
+        body: { bucket: 'gemini' },
+      });
+      assert.equal(indArb.status, 400);
+      assert.equal(indArb.data.code, 'ARBITRATION_SHARED_POOL_ONLY');
+
+      // 8. Cycle rollover on Gemini archives arbitratedUsedPct and resets Gemini only
+      await api(arbMock.url, '/api/families/fam_arb/policy', {
+        method: 'PATCH',
+        token: arbMasterTok,
+        body: { mode: 'shared_pool' },
+      });
+      const gR2 = '2027-01-07T00:00:00Z';
+      const rollRes = await api(arbMock.url, '/api/families/fam_arb/report', {
+        method: 'POST',
+        token: arbMasterTok,
+        body: { snapshot: { gemini: { weeklyRemainingFraction: 1.0, weeklyResetTime: gR2 } } },
+      });
+      assert.deepEqual(rollRes.data.rollovers, ['gemini']);
+      const postRoll = await api(arbMock.url, '/api/families/fam_arb/state', { token: arbMasterTok });
+      assert.equal(postRoll.data.history[0].members.find((m) => m.memberId === idA).arbitratedUsedPct, 1.67);
+      assert.equal(postRoll.data.members.find((m) => m.memberId === idA).usage.gemini.arbitratedUsedPct, 0);
+      assert.equal(postRoll.data.members.find((m) => m.memberId === idB).usage.thirdParty.arbitratedUsedPct, 5);
+    } finally {
+      await arbMock.close();
+    }
+    logPass('7b. Unattributed quota arbitration: RBAC, exact split, block, anomaly resolve, validation, QuotaManager, rollover');
 
     // 8. Syntax check Cloudflare Worker entrypoint via node --check
     for (const rel of ['cloudflare-worker/src/attribution.js', 'cloudflare-worker/src/core.js', 'cloudflare-worker/src/familyDO.js', 'cloudflare-worker/src/index.js']) {

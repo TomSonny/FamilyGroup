@@ -275,6 +275,32 @@ export function createQuotaMcpServer() {
   );
 
   server.registerTool(
+    'quota_arbitrate_unattributed',
+    {
+      title: 'Arbitrate Unattributed Quota',
+      description: '母号手动仲裁未归因额度：将指定额度桶（gemini 或 thirdParty）的未归因消耗平摊给家庭组成员（默认全额平摊给所有成员，支持指定额度、排除母号或选择特定成员）。',
+      inputSchema: {
+        bucket: z.enum(['gemini', 'thirdParty']).describe('要仲裁的额度桶：gemini 或 thirdParty'),
+        amountPct: z.number().gt(0).max(100).optional().describe('要平摊的百分比（留空则全额平摊该桶全部未归因额度）'),
+        memberIds: z.array(z.string()).min(1).optional().describe('指定参与平摊的成员 ID 列表（留空则按 includeMaster 自动选取）'),
+        includeMaster: z.boolean().optional().default(true).describe('未指定 memberIds 时是否包含母号共同平摊'),
+        note: z.string().max(120).optional().describe('可选仲裁备注'),
+      },
+    },
+    async (args) => {
+      try {
+        const { arbitration, status } = await manager.arbitrateUnattributed(args);
+        return okModel({
+          arbitration,
+          summary: manager.getSafeSummaryForModel(status),
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
     'quota_get_audit',
     {
       title: 'Get Family Audit Log',
@@ -515,6 +541,30 @@ export function createQuotaMcpServer() {
       try {
         const status = await manager.updatePolicy(args);
         return okApp(status, 'Policy updated');
+      } catch (err) {
+        return errResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    'quota_app_arbitrate',
+    {
+      title: 'App Arbitrate Unattributed Quota',
+      description: 'App-only: manually arbitrate and evenly split unattributed quota across selected members.',
+      inputSchema: {
+        bucket: z.enum(['gemini', 'thirdParty']),
+        amountPct: z.number().gt(0).max(100).nullable().optional(),
+        memberIds: z.array(z.string()).min(1).optional(),
+        includeMaster: z.boolean().optional(),
+        note: z.string().max(120).optional(),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        const { arbitration, status } = await manager.arbitrateUnattributed(args);
+        return okApp({ ...status, lastArbitration: arbitration }, 'Quota arbitrated');
       } catch (err) {
         return errResult(err);
       }

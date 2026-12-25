@@ -1,6 +1,7 @@
 import {
   BUCKETS,
   BUCKET_LABELS,
+  arbitrateUnattributedQuota,
   clampPct,
   classifyModelBucket,
   createEmptyBucketStats,
@@ -96,6 +97,7 @@ function sanitizeMemberView(state, member) {
       gemini: {
         usedPct: decision.buckets.gemini.usedPct,
         attributedUsedPct: roundPct(member.buckets?.gemini?.attributedUsedPct || 0),
+        arbitratedUsedPct: roundPct(member.buckets?.gemini?.arbitratedUsedPct || 0),
         pendingCostUnits: Math.round(member.buckets?.gemini?.pendingCostUnits || 0),
         ownRemainingPct: typeof member.buckets?.gemini?.ownRemainingFraction === 'number'
           ? roundPct(member.buckets.gemini.ownRemainingFraction * 100)
@@ -109,6 +111,7 @@ function sanitizeMemberView(state, member) {
       thirdParty: {
         usedPct: decision.buckets.thirdParty.usedPct,
         attributedUsedPct: roundPct(member.buckets?.thirdParty?.attributedUsedPct || 0),
+        arbitratedUsedPct: roundPct(member.buckets?.thirdParty?.arbitratedUsedPct || 0),
         pendingCostUnits: Math.round(member.buckets?.thirdParty?.pendingCostUnits || 0),
         ownRemainingPct: typeof member.buckets?.thirdParty?.ownRemainingFraction === 'number'
           ? roundPct(member.buckets.thirdParty.ownRemainingFraction * 100)
@@ -379,6 +382,9 @@ export class FamilyGroupController {
 
     if (method === 'PATCH' && subPath === 'policy') {
       return this.handleUpdatePolicy(request, state, caller);
+    }
+    if (method === 'POST' && subPath === 'arbitrate') {
+      return this.handleArbitrate(request, state, caller);
     }
     if (method === 'GET' && subPath === 'audit') {
       return jsonResponse({
@@ -904,6 +910,27 @@ export class FamilyGroupController {
 
     await this.saveState(state);
     return jsonResponse({ ok: true, policy: state.policy, state: buildScopedStateResponse(state, caller) });
+  }
+
+  async handleArbitrate(request, state, caller) {
+    const body = await this.readJson(request);
+    const res = arbitrateUnattributedQuota(state, caller, {
+      bucket: body.bucket,
+      amountPct: body.amountPct,
+      memberIds: body.memberIds,
+      includeMaster: body.includeMaster,
+      note: body.note,
+      nowIso: new Date().toISOString(),
+    });
+    if (!res.ok) {
+      return errorResponse(res.error, res.status || 400, res.code || 'ARBITRATION_FAILED');
+    }
+    await this.saveState(state);
+    return jsonResponse({
+      ok: true,
+      arbitration: res.arbitration,
+      state: buildScopedStateResponse(state, caller),
+    });
   }
 
   _githubUpdateConfig() {
