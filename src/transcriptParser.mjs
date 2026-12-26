@@ -1,12 +1,55 @@
 import fs from 'node:fs';
 
-export function classifyModelBucket(modelName) {
-  if (!modelName) return 'gemini';
-  const s = String(modelName).toLowerCase();
-  if (/(claude|opus|sonnet|haiku|gpt|o1|o3|o4|3p|third[_-]?party)/.test(s)) {
+export function resolveModelBucketStrict(modelName) {
+  if (!modelName) return 'unknown';
+  const s = String(modelName).trim().toLowerCase();
+  if (!s) return 'unknown';
+  if (/(claude|opus|sonnet|haiku|gpt|o1|o3|o4|3p|third[_-]?party|anthropic|openai|codex)/.test(s)) {
     return 'thirdParty';
   }
-  return 'gemini';
+  if (/(gemini|neon|carbon|helium|hydrogen|orchestrator|flash|pro|ultra)/.test(s)) {
+    return 'gemini';
+  }
+  return 'unknown';
+}
+
+export function classifyModelBucket(modelName) {
+  return resolveModelBucketStrict(modelName) === 'thirdParty' ? 'thirdParty' : 'gemini';
+}
+
+export function readLatestTranscriptModel(transcriptPath) {
+  if (!transcriptPath || !fs.existsSync(transcriptPath)) return '';
+  let fd;
+  try {
+    const stat = fs.statSync(transcriptPath);
+    if (!stat.isFile() || stat.size <= 0) return '';
+    const readSize = Math.min(stat.size, 32768);
+    const buf = Buffer.alloc(readSize);
+    fd = fs.openSync(transcriptPath, 'r');
+    const bytesRead = fs.readSync(fd, buf, 0, readSize, stat.size - readSize);
+    const text = buf.subarray(0, bytesRead).toString('utf8');
+    const lines = text.split(/\r?\n/);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const trimmed = lines[i].trim();
+      if (!trimmed) continue;
+      let obj;
+      try {
+        obj = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+      if (obj?.model && resolveModelBucketStrict(obj.model) !== 'unknown') {
+        return String(obj.model);
+      }
+    }
+    return '';
+  } catch {
+    return '';
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
 }
 
 export function getModelTierWeight(modelName) {

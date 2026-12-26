@@ -4,28 +4,28 @@
       {
         "type": "command",
         "command": "node ./hooks/hook-entry.mjs SessionStart",
-        "timeout": 5
+        "timeout": 6
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
         "command": "node ./hooks/hook-entry.mjs PreInvocation",
-        "timeout": 6
+        "timeout": 12
       }
     ],
     "PostInvocation": [
       {
         "type": "command",
         "command": "node ./hooks/hook-entry.mjs PostInvocation",
-        "timeout": 5
+        "timeout": 8
       }
     ],
     "Stop": [
       {
         "type": "command",
         "command": "node ./hooks/hook-entry.mjs Stop",
-        "timeout": 5
+        "timeout": 6
       }
     ],
     "PreToolUse": [
@@ -35,7 +35,7 @@
           {
             "type": "command",
             "command": "node ./hooks/hook-entry.mjs PreToolUse",
-            "timeout": 4
+            "timeout": 6
           }
         ]
       }

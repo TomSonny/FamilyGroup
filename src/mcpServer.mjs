@@ -261,6 +261,13 @@ export function createQuotaMcpServer() {
           mode: z.enum(['grace_strict', 'strict', 'cache_only']).optional(),
           graceMinutes: z.number().min(0).max(1440).optional(),
         }).optional(),
+        resetReleasePolicy: z.object({
+          noticeHoursBeforeReset: z.number().min(0).max(48).optional(),
+          freePoolEnabled: z.boolean().optional(),
+          freePoolHoursBeforeReset: z.number().min(0).max(48).optional(),
+          freePoolIncludeReserveFloor: z.boolean().optional(),
+          freePoolAllowZeroCapMembers: z.boolean().optional(),
+        }).optional(),
         allowMasterSelfBlock: z.boolean().optional(),
       },
     },
@@ -532,6 +539,13 @@ export function createQuotaMcpServer() {
         offlinePolicy: z.object({
           mode: z.enum(['grace_strict', 'strict', 'cache_only']).optional(),
           graceMinutes: z.number().min(0).max(1440).optional(),
+        }).optional(),
+        resetReleasePolicy: z.object({
+          noticeHoursBeforeReset: z.number().min(0).max(48).optional(),
+          freePoolEnabled: z.boolean().optional(),
+          freePoolHoursBeforeReset: z.number().min(0).max(48).optional(),
+          freePoolIncludeReserveFloor: z.boolean().optional(),
+          freePoolAllowZeroCapMembers: z.boolean().optional(),
         }).optional(),
         allowMasterSelfBlock: z.boolean().optional(),
       },

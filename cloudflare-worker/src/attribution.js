@@ -1,5 +1,13 @@
 export const BUCKETS = ['gemini', 'thirdParty'];
 
+export const DEFAULT_RESET_RELEASE_POLICY = {
+  noticeHoursBeforeReset: 4,
+  freePoolEnabled: true,
+  freePoolHoursBeforeReset: 4,
+  freePoolIncludeReserveFloor: true,
+  freePoolAllowZeroCapMembers: true,
+};
+
 export const DEFAULT_POLICY = {
   mode: 'shared_pool', // 'shared_pool' | 'individual'
   reserveFloorPct: {
@@ -10,9 +18,35 @@ export const DEFAULT_POLICY = {
     mode: 'grace_strict', // 'grace_strict' | 'strict' | 'cache_only'
     graceMinutes: 10,
   },
+  resetReleasePolicy: { ...DEFAULT_RESET_RELEASE_POLICY },
   allowMasterSelfBlock: false,
   familyName: '我的家庭组',
 };
+
+export function normalizeResetReleasePolicy(policy) {
+  const raw = policy?.resetReleasePolicy && typeof policy.resetReleasePolicy === 'object'
+    ? policy.resetReleasePolicy
+    : {};
+  const clampHours = (val, fallback) => {
+    if (val === undefined || val === null || val === '') return fallback;
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(0, Math.min(48, Math.round(n * 100) / 100));
+  };
+  return {
+    noticeHoursBeforeReset: clampHours(raw.noticeHoursBeforeReset, DEFAULT_RESET_RELEASE_POLICY.noticeHoursBeforeReset),
+    freePoolEnabled: raw.freePoolEnabled === undefined
+      ? DEFAULT_RESET_RELEASE_POLICY.freePoolEnabled
+      : Boolean(raw.freePoolEnabled),
+    freePoolHoursBeforeReset: clampHours(raw.freePoolHoursBeforeReset, DEFAULT_RESET_RELEASE_POLICY.freePoolHoursBeforeReset),
+    freePoolIncludeReserveFloor: raw.freePoolIncludeReserveFloor === undefined
+      ? DEFAULT_RESET_RELEASE_POLICY.freePoolIncludeReserveFloor
+      : Boolean(raw.freePoolIncludeReserveFloor),
+    freePoolAllowZeroCapMembers: raw.freePoolAllowZeroCapMembers === undefined
+      ? DEFAULT_RESET_RELEASE_POLICY.freePoolAllowZeroCapMembers
+      : Boolean(raw.freePoolAllowZeroCapMembers),
+  };
+}
 
 export const BUCKET_LABELS = {
   gemini: 'Gemini 周额度',
@@ -28,13 +62,21 @@ export function normalizeBucket(input) {
   return 'gemini';
 }
 
-export function classifyModelBucket(modelName) {
-  if (!modelName) return 'gemini';
-  const s = String(modelName).toLowerCase();
-  if (/(claude|opus|sonnet|haiku|gpt|o1|o3|o4|3p|third[_-]?party)/.test(s)) {
+export function resolveModelBucketStrict(modelName) {
+  if (!modelName) return 'unknown';
+  const s = String(modelName).trim().toLowerCase();
+  if (!s) return 'unknown';
+  if (/(claude|opus|sonnet|haiku|gpt|o1|o3|o4|3p|third[_-]?party|anthropic|openai|codex)/.test(s)) {
     return 'thirdParty';
   }
-  return 'gemini';
+  if (/(gemini|neon|carbon|helium|hydrogen|orchestrator|flash|pro|ultra)/.test(s)) {
+    return 'gemini';
+  }
+  return 'unknown';
+}
+
+export function classifyModelBucket(modelName) {
+  return resolveModelBucketStrict(modelName) === 'thirdParty' ? 'thirdParty' : 'gemini';
 }
 
 export function clampPct(val) {
@@ -53,6 +95,7 @@ export function createEmptyBucketStats() {
   return {
     attributedUsedPct: 0,
     arbitratedUsedPct: 0,
+    freePoolUsedPct: 0,
     pendingCostUnits: 0,
     ownRemainingFraction: null,
     ownResetTime: null,
@@ -78,6 +121,10 @@ export function createEmptyPoolBucket() {
     pctPerCostUnit: 1e-7, // Conservative prior: 10M cost units ~ 1%
     calibratedSamples: 0,
     unattributedUsedPct: 0,
+    freePoolSnapshotRemainingPct: null,
+    freePoolCycleResetTime: null,
+    freePoolUsedPct: 0,
+    freePoolEnteredAt: null,
   };
 }
 
@@ -91,6 +138,7 @@ export function createInitialFamilyState({ familyId, familyName, nowIso }) {
       ...DEFAULT_POLICY,
       reserveFloorPct: { ...DEFAULT_POLICY.reserveFloorPct },
       offlinePolicy: { ...DEFAULT_POLICY.offlinePolicy },
+      resetReleasePolicy: { ...DEFAULT_RESET_RELEASE_POLICY },
       familyName: familyName || DEFAULT_POLICY.familyName,
     },
     pool: {
@@ -115,7 +163,7 @@ export function pushCapped(list, item, maxLen) {
 
 export function estimateCappedPendingPct(poolBucket, pendingCostUnits, attributedUsedPct = 0) {
   const raw = Math.max(0, Number(pendingCostUnits) || 0) * sanitizeRate(poolBucket?.pctPerCostUnit);
-  const windowCap = (poolBucket?.calibratedSamples || 0) > 0 ? 5.0 : 1.0;
+  const windowCap = (poolBucket?.calibratedSamples || 0) > 0 ? 15.0 : 1.0;
   let est = Math.min(raw, windowCap);
   if (typeof poolBucket?.remainingFraction === 'number' && Number.isFinite(poolBucket.remainingFraction)) {
     const totalPoolUsedPct = clampPct((1 - poolBucket.remainingFraction) * 100);
@@ -123,6 +171,96 @@ export function estimateCappedPendingPct(poolBucket, pendingCostUnits, attribute
     est = Math.min(est, Math.max(0, maxAllowedTotal - (attributedUsedPct || 0)));
   }
   return roundPct(est);
+}
+
+export function computeBucketResetWindow(poolBucket, policy, bucket, nowMs = Date.now()) {
+  const rel = normalizeResetReleasePolicy(policy);
+  const mode = policy?.mode || 'shared_pool';
+  const cycleResetTime = poolBucket?.cycleResetTime || null;
+  const resetMs = cycleResetTime ? Date.parse(cycleResetTime) : NaN;
+  const msUntilReset = Number.isFinite(resetMs) ? resetMs - nowMs : null;
+  const noticeActive =
+    rel.noticeHoursBeforeReset > 0 &&
+    msUntilReset !== null &&
+    msUntilReset > 0 &&
+    msUntilReset <= rel.noticeHoursBeforeReset * 3600_000;
+  const inFreePoolWindow =
+    mode === 'shared_pool' &&
+    rel.freePoolEnabled &&
+    rel.freePoolHoursBeforeReset > 0 &&
+    msUntilReset !== null &&
+    msUntilReset > 0 &&
+    msUntilReset <= rel.freePoolHoursBeforeReset * 3600_000;
+  const poolRemainingPct =
+    typeof poolBucket?.remainingFraction === 'number' && Number.isFinite(poolBucket.remainingFraction)
+      ? roundPct(poolBucket.remainingFraction * 100)
+      : null;
+  const reserveFloorPct = Number(policy?.reserveFloorPct?.[bucket] ?? 0);
+  let freePoolRemainingPct = 0;
+  if (inFreePoolWindow) {
+    if (poolRemainingPct === null) {
+      freePoolRemainingPct = null;
+    } else if (rel.freePoolIncludeReserveFloor) {
+      freePoolRemainingPct = roundPct(Math.max(0, poolRemainingPct));
+    } else {
+      freePoolRemainingPct = roundPct(Math.max(0, poolRemainingPct - reserveFloorPct));
+    }
+  }
+  const freePoolActive = inFreePoolWindow && (freePoolRemainingPct === null || freePoolRemainingPct > 0);
+  return {
+    cycleResetTime,
+    msUntilReset,
+    noticeHoursBeforeReset: rel.noticeHoursBeforeReset,
+    noticeActive,
+    freePoolEnabled: rel.freePoolEnabled,
+    freePoolHoursBeforeReset: rel.freePoolHoursBeforeReset,
+    freePoolIncludeReserveFloor: rel.freePoolIncludeReserveFloor,
+    freePoolAllowZeroCapMembers: rel.freePoolAllowZeroCapMembers,
+    inFreePoolWindow,
+    freePoolActive,
+    freePoolRemainingPct,
+  };
+}
+
+export function latchFreePoolWindow(state, bucket, nowIso, preDropRemainingFraction = null) {
+  const poolBucket = state.pool?.[bucket];
+  if (!poolBucket) return false;
+  const nowMs = nowIso ? (Date.parse(nowIso) || Date.now()) : Date.now();
+  const win = computeBucketResetWindow(poolBucket, state.policy, bucket, nowMs);
+  if (!win.inFreePoolWindow || !poolBucket.cycleResetTime) return false;
+  if (poolBucket.freePoolCycleResetTime === poolBucket.cycleResetTime) return false;
+  const baseRemFrac =
+    typeof preDropRemainingFraction === 'number' && Number.isFinite(preDropRemainingFraction)
+      ? preDropRemainingFraction
+      : poolBucket.remainingFraction;
+  const reserveFloorPct = Number(state.policy?.reserveFloorPct?.[bucket] ?? 0);
+  const allocatedPct =
+    typeof baseRemFrac === 'number' && Number.isFinite(baseRemFrac)
+      ? (win.freePoolIncludeReserveFloor
+          ? roundPct(Math.max(0, baseRemFrac * 100))
+          : roundPct(Math.max(0, baseRemFrac * 100 - reserveFloorPct)))
+      : null;
+  if (allocatedPct !== null && allocatedPct <= 0) return false;
+
+  poolBucket.freePoolCycleResetTime = poolBucket.cycleResetTime;
+  poolBucket.freePoolSnapshotRemainingPct = allocatedPct;
+  poolBucket.freePoolUsedPct = 0;
+  poolBucket.freePoolEnteredAt = nowIso || new Date(nowMs).toISOString();
+
+  pushCapped(
+    state.events,
+    {
+      id: `evt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      type: 'free_pool_activated',
+      bucket,
+      memberId: null,
+      allocatedPct,
+      message: `🎉 ${BUCKET_LABELS[bucket]} 距离周期重置不足 ${win.freePoolHoursBeforeReset} 小时，已将剩余 ${allocatedPct !== null ? allocatedPct.toFixed(1) + '%' : '可用额度'} 分配至共享自由额度池，全员可使用至周期重置。`,
+      timestamp: poolBucket.freePoolEnteredAt,
+    },
+    100
+  );
+  return true;
 }
 
 export function getMemberEffectiveUsedPct(state, member, bucket) {
@@ -218,6 +356,10 @@ export function rolloverBucketCycle(state, bucket, { newRemainingFraction, newRe
   poolBucket.remainingFraction = newRemainingFraction;
   poolBucket.cycleResetTime = newResetTime || poolBucket.cycleResetTime || null;
   poolBucket.unattributedUsedPct = 0;
+  poolBucket.freePoolSnapshotRemainingPct = null;
+  poolBucket.freePoolCycleResetTime = null;
+  poolBucket.freePoolUsedPct = 0;
+  poolBucket.freePoolEnteredAt = null;
   poolBucket.lastSnapshotAt = nowIso;
   poolBucket.lastSnapshotBy = reportedBy || null;
 
@@ -358,6 +500,7 @@ export function reconcileBucketSnapshot(state, member, bucket, snapshotBucket, n
     if (clampedNewRem > prevRem) {
       poolBucket.remainingFraction = clampedNewRem;
     }
+    latchFreePoolWindow(state, bucket, nowIso, clampedNewRem);
     const nowMs = Date.parse(nowIso);
     for (const m of Object.values(state.members)) {
       const mBucket = m.buckets?.[bucket];
@@ -367,7 +510,7 @@ export function reconcileBucketSnapshot(state, member, bucket, snapshotBucket, n
         continue;
       }
       const repMs = mBucket.lastReportedAt ? Date.parse(mBucket.lastReportedAt) : NaN;
-      if (Number.isFinite(nowMs) && Number.isFinite(repMs) && nowMs - repMs >= 15_000) {
+      if (Number.isFinite(nowMs) && Number.isFinite(repMs) && nowMs - repMs >= 300_000) {
         mBucket.pendingCostUnits = 0;
       }
     }
@@ -375,7 +518,13 @@ export function reconcileBucketSnapshot(state, member, bucket, snapshotBucket, n
   }
 
   const dropPct = roundPct(rawDropPct);
+  const nowMs = Date.parse(nowIso) || Date.now();
+  latchFreePoolWindow(state, bucket, nowIso, prevRem);
+  const postWin = computeBucketResetWindow({ ...poolBucket, remainingFraction: prevRem }, state.policy, bucket, nowMs);
   poolBucket.remainingFraction = clampedNewRem;
+  if (postWin.freePoolActive) {
+    poolBucket.freePoolUsedPct = roundPct((poolBucket.freePoolUsedPct || 0) + dropPct);
+  }
 
   // Gather active members with pending weighted cost units in this bucket
   const activeMembers = Object.values(state.members).filter((m) => (m.buckets?.[bucket]?.pendingCostUnits || 0) > 0);
@@ -388,6 +537,9 @@ export function reconcileBucketSnapshot(state, member, bucket, snapshotBucket, n
       const share = mBucket.pendingCostUnits / totalPendingCost;
       const alloc = roundPct(dropPct * share);
       mBucket.attributedUsedPct = clampPct((mBucket.attributedUsedPct || 0) + alloc);
+      if (postWin.freePoolActive) {
+        mBucket.freePoolUsedPct = clampPct((mBucket.freePoolUsedPct || 0) + alloc);
+      }
       mBucket.pendingCostUnits = 0;
     }
 
@@ -660,7 +812,8 @@ export function arbitrateUnattributedQuota(
 }
 
 export function evaluateMemberDecision(state, member, { modelName, bucket, nowIso, offlinePendingByBucket } = {}) {
-  const effectiveBucket = bucket ? normalizeBucket(bucket) : classifyModelBucket(modelName);
+  const effectiveNowIso = nowIso || new Date().toISOString();
+  const nowMs = Date.parse(effectiveNowIso) || Date.now();
   const policy = state.policy || DEFAULT_POLICY;
   const blockedBuckets = [];
   const bucketDetails = {};
@@ -680,10 +833,11 @@ export function evaluateMemberDecision(state, member, { modelName, bucket, nowIs
       ? roundPct(poolBucket.remainingFraction * 100)
       : null;
     const reserveFloorPct = Number(policy.reserveFloorPct?.[b] ?? 0);
+    const win = computeBucketResetWindow(poolBucket, policy, b, nowMs);
 
     let bucketBlocked = false;
     let bucketReason = '';
-    let bucketCode = 'OK';
+    let bucketCode = win.freePoolActive ? 'OK_FREE_POOL' : 'OK';
 
     const enforceOnThisMember = member.role !== 'master' || Boolean(policy.allowMasterSelfBlock);
 
@@ -692,6 +846,16 @@ export function evaluateMemberDecision(state, member, { modelName, bucket, nowIs
         bucketBlocked = true;
         bucketCode = 'MEMBER_PAUSED';
         bucketReason = `母号已暂停成员「${member.displayName}」的使用权限，无法继续消耗额度。`;
+      } else if (win.freePoolActive) {
+        if (typeof limitPct === 'number' && Number.isFinite(limitPct) && limitPct === 0 && !win.freePoolAllowZeroCapMembers) {
+          bucketBlocked = true;
+          bucketCode = 'BUCKET_FORBIDDEN';
+          bucketReason = `母号已禁止成员「${member.displayName}」使用 ${BUCKET_LABELS[b]}（上限 0%）。`;
+        } else {
+          bucketBlocked = false;
+          bucketCode = 'OK_FREE_POOL';
+          bucketReason = '';
+        }
       } else if (typeof limitPct === 'number' && Number.isFinite(limitPct) && usedPct >= limitPct) {
         bucketBlocked = true;
         bucketCode = limitPct === 0 ? 'BUCKET_FORBIDDEN' : 'MEMBER_LIMIT_EXCEEDED';
@@ -727,20 +891,83 @@ export function evaluateMemberDecision(state, member, { modelName, bucket, nowIs
         ? roundPct(poolBucket.fiveHourRemainingFraction * 100)
         : null,
       fiveHourResetTime: poolBucket.fiveHourResetTime,
+      freePoolActive: win.freePoolActive,
+      freePoolRemainingPct: win.freePoolRemainingPct,
+      noticeActive: win.noticeActive,
+      msUntilReset: win.msUntilReset,
       blocked: bucketBlocked,
       code: bucketCode,
       reason: bucketReason,
     };
   }
 
-  const target = bucketDetails[effectiveBucket];
+  if (bucket) {
+    const targetBucket = normalizeBucket(bucket);
+    const target = bucketDetails[targetBucket];
+    return {
+      allowed: !target.blocked,
+      bucket: targetBucket,
+      code: target.code,
+      reason: target.reason,
+      freePoolActive: target.freePoolActive,
+      freePoolRemainingPct: target.freePoolRemainingPct,
+      blockedBuckets,
+      buckets: bucketDetails,
+      evaluatedAt: effectiveNowIso,
+    };
+  }
+
+  const strict = resolveModelBucketStrict(modelName);
+  if (strict !== 'unknown') {
+    const target = bucketDetails[strict];
+    return {
+      allowed: !target.blocked,
+      bucket: strict,
+      code: target.code,
+      reason: target.reason,
+      freePoolActive: target.freePoolActive,
+      freePoolRemainingPct: target.freePoolRemainingPct,
+      blockedBuckets,
+      buckets: bucketDetails,
+      evaluatedAt: effectiveNowIso,
+    };
+  }
+
+  if (blockedBuckets.length > 0) {
+    const blockedBucket = blockedBuckets.includes('thirdParty') && !blockedBuckets.includes('gemini')
+      ? 'thirdParty'
+      : blockedBuckets[0];
+    const bDetail = bucketDetails[blockedBucket];
+    const otherBucket = blockedBucket === 'thirdParty' ? 'gemini' : 'thirdParty';
+    const trimmedModel = modelName ? String(modelName).trim() : '';
+    const reason = trimmedModel && !bucketDetails[otherBucket].blocked
+      ? `当前模型「${trimmedModel}」无法确定所属额度桶，且您的 ${BUCKET_LABELS[blockedBucket]} 已受限（${bDetail.reason}）。请手动切换至允许的 ${BUCKET_LABELS[otherBucket]} 模型后继续。`
+      : bDetail.reason;
+    return {
+      allowed: false,
+      bucket: blockedBucket,
+      code: bDetail.code,
+      reason,
+      freePoolActive: false,
+      freePoolRemainingPct: 0,
+      blockedBuckets,
+      buckets: bucketDetails,
+      evaluatedAt: effectiveNowIso,
+    };
+  }
+
+  const anyFree = bucketDetails.gemini.freePoolActive || bucketDetails.thirdParty.freePoolActive;
   return {
-    allowed: !target.blocked,
-    bucket: effectiveBucket,
-    code: target.code,
-    reason: target.reason,
+    allowed: true,
+    bucket: 'gemini',
+    code: anyFree ? 'OK_FREE_POOL' : 'OK',
+    reason: '',
+    freePoolActive: anyFree,
+    freePoolRemainingPct: anyFree
+      ? Math.max(bucketDetails.gemini.freePoolRemainingPct || 0, bucketDetails.thirdParty.freePoolRemainingPct || 0)
+      : 0,
     blockedBuckets,
     buckets: bucketDetails,
-    evaluatedAt: nowIso || new Date().toISOString(),
+    evaluatedAt: effectiveNowIso,
   };
 }

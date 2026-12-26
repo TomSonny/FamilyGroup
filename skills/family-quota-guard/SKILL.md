@@ -18,7 +18,7 @@ description: 管理 Google 家庭组周额度同步、母号阈值限额、预�
 - `quota_join_family`：成员凭 `fqg1:...` 加入令牌加入家庭组。
 - `quota_create_invite`：母号生成邀请码（完整的 `fqg1:...` 令牌在面板「邀请与成员包」页查看和复制）。
 - `quota_manage_member`：母号调整成员 Gemini / Claude(3P) 周额度阈值（`0` = 禁止使用，`null` = 不限）、暂停/恢复、重置用量或移除成员。
-- `quota_update_policy`：母号切换 `shared_pool` / `individual` 模式、修改预留底线 % 与离线宽限策略。
+- `quota_update_policy`：母号切换 `shared_pool` / `individual` 模式、修改预留底线 %、离线宽限策略以及 `resetReleasePolicy`（重置前消息提醒与共享自由额度池规则）。
 - `quota_arbitrate_unattributed`：母号手动仲裁未归因额度，将指定额度桶的未归因消耗平摊给家庭组成员（支持部分平摊、排除母号、指定成员列表与审计备注）。
 - `quota_get_audit`：母号查看异常告警（无归因消耗）、审计事件与历史周周期归档。
 - `quota_check_update`：从 GitHub 仓库（`TomSonny/FamilyGroup` `main`）检查新版本。

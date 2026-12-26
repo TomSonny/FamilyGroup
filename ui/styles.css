@@ -208,6 +208,31 @@ html, body {
   color: var(--fg-info);
 }
 
+.fqg-banner.success {
+  border-color: var(--bd-success);
+  background: var(--bg-success);
+  color: var(--fg-success);
+}
+
+.fqg-freepool-card {
+  border-color: var(--bd-success);
+  background: linear-gradient(135deg, var(--bg-success), var(--bg-2));
+  margin-bottom: 14px;
+}
+
+.fqg-freepool-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 8px;
+}
+
+.fqg-freepool-item {
+  background: var(--bg-1);
+  border: 1px solid var(--bd-success);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+
 .fqg-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));

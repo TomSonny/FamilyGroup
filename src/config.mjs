@@ -12,7 +12,7 @@ function readPluginVersion() {
   } catch {
     // fallback below
   }
-  return '1.2.0';
+  return '1.3.0';
 }
 export function getCurrentPluginVersion() {
   return readPluginVersion();
@@ -124,6 +124,7 @@ export function defaultState() {
     },
     transcriptCursors: {},
     debouncedNotices: {},
+    lastInvocationContext: null,
     updateMeta: null,
   };
 }

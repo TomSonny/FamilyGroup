@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { FamilyGroupController } from '../cloudflare-worker/src/core.js';
+import { createInitialFamilyState, createEmptyBucketStats, reconcileBucketSnapshot } from '../cloudflare-worker/src/attribution.js';
 import { QuotaManager } from '../src/manager.mjs';
 import { collectAgyUsage } from '../src/usageCollector.mjs';
 import { encodeJoinToken, decodeJoinToken, readOutbox } from '../src/config.mjs';
@@ -243,6 +244,12 @@ async function main() {
     assert.ok(
       html.includes('仲裁平摊') || html.includes('\\u4EF2\\u88C1\\u5E73\\u644A'),
       'dist/dashboard.html missing arbitration button label'
+    );
+    assert.ok(html.includes('p-freepool-enabled'), 'dist/dashboard.html missing p-freepool-enabled');
+    assert.ok(html.includes('p-notice-hours'), 'dist/dashboard.html missing p-notice-hours');
+    assert.ok(
+      /共享自由额度池|\\u5171\\u4eab\\u81ea\\u7531\\u989d\\u5ea6\\u6c60/i.test(html),
+      'dist/dashboard.html missing Shared Free Quota Pool label'
     );
     logPass(`1. UI bundle built cleanly (${(sizeBytes / 1024).toFixed(1)} KB)`);
 
@@ -1170,6 +1177,454 @@ async function main() {
       await arbMock.close();
     }
     logPass('7b. Unattributed quota arbitration: RBAC, exact split, block, anomaly resolve, validation, QuotaManager, rollover');
+
+    // 7c. Interception hardening & attribution leak regression tests
+    const hardMock = await startMockWorkerServer();
+    try {
+      const gFar = new Date(Date.now() + 5 * 86400_000).toISOString();
+      const tFar = new Date(Date.now() + 5 * 86400_000).toISOString();
+      const hInit = await api(hardMock.url, '/api/families/init', {
+        method: 'POST',
+        body: {
+          familyId: 'fam_hard',
+          familyName: '加固测试组',
+          mode: 'shared_pool',
+          reserveFloorPct: { gemini: 10, thirdParty: 10 },
+          snapshot: {
+            gemini: { weeklyRemainingFraction: 1.0, weeklyResetTime: gFar },
+            thirdParty: { weeklyRemainingFraction: 1.0, weeklyResetTime: tFar },
+          },
+        },
+      });
+      const hMasterTok = hInit.data.masterToken;
+      const hInv = await api(hardMock.url, '/api/families/fam_hard/invites', {
+        method: 'POST',
+        token: hMasterTok,
+        body: { geminiWeeklyLimitPct: 60, thirdPartyWeeklyLimitPct: 50, maxUses: 1 },
+      });
+      const hJoin = await api(hardMock.url, '/api/families/fam_hard/join', {
+        method: 'POST',
+        body: { inviteCode: hInv.data.invite.code, displayName: '成员H' },
+      });
+      const hTok = hJoin.data.memberToken;
+      const hId = hJoin.data.memberId;
+
+      // Put Member H at Gemini 20%/60% (allowed) and 3P 50%/50% (blocked)
+      await api(hardMock.url, '/api/families/fam_hard/report', {
+        method: 'POST',
+        token: hTok,
+        body: {
+          events: [
+            { turnId: 'h-g1', bucket: 'gemini', costUnits: 2000, inputTokens: 1000, outputTokens: 100 },
+            { turnId: 'h-t1', bucket: 'thirdParty', costUnits: 5000, inputTokens: 1000, outputTokens: 100 },
+          ],
+          snapshot: {
+            gemini: { weeklyRemainingFraction: 0.80, weeklyResetTime: gFar },
+            thirdParty: { weeklyRemainingFraction: 0.50, weeklyResetTime: tFar },
+          },
+        },
+      });
+
+      const hDataDir = path.join(tmpRoot, 'hard-member-data');
+      fs.mkdirSync(hDataDir, { recursive: true });
+      fs.writeFileSync(path.join(hDataDir, 'config.json'), JSON.stringify({
+        role: 'member',
+        workerUrl: hardMock.url,
+        familyId: 'fam_hard',
+        memberId: hId,
+        displayName: '成员H',
+        token: hTok,
+        configuredAt: new Date().toISOString(),
+      }));
+
+      // Explicit 3P blocked
+      const blk3p = await runHook('PreInvocation', { conversationId: 'c-h1', invocationNum: 0, modelName: 'claude-opus-5.5' }, hDataDir);
+      assertStrictPreInvocationSchema(blk3p.parsed);
+      assert.equal(blk3p.parsed.terminationBehavior, 'terminate');
+
+      // Unknown / auto / empty blocked conservatively when a bucket is restricted
+      const blkAuto = await runHook('PreInvocation', { conversationId: 'c-h2', invocationNum: 0, modelName: 'auto' }, hDataDir);
+      assertStrictPreInvocationSchema(blkAuto.parsed);
+      assert.equal(blkAuto.parsed.terminationBehavior, 'terminate');
+      assert.ok(blkAuto.parsed.injectSteps[0].errorMessage.userMessage.includes('auto'));
+      assert.ok(blkAuto.parsed.injectSteps[0].errorMessage.userMessage.includes('切换'));
+
+      const blkEmpty = await runHook('PreInvocation', { conversationId: 'c-h3', invocationNum: 0, modelName: '' }, hDataDir);
+      assertStrictPreInvocationSchema(blkEmpty.parsed);
+      assert.equal(blkEmpty.parsed.terminationBehavior, 'terminate');
+
+      // Explicit Gemini allowed -> records lastInvocationContext for conv c-ok-g
+      const okG = await runHook('PreInvocation', { conversationId: 'c-ok-g', invocationNum: 0, modelName: 'gemini-4-neon' }, hDataDir);
+      assert.deepEqual(okG.parsed, {});
+
+      // PreToolUse with empty modelName on same conv c-ok-g allowed via lastInvocationContext
+      const toolOkSame = await runHook('PreToolUse', { conversationId: 'c-ok-g', modelName: '', toolCall: { name: 'run_command' } }, hDataDir);
+      assert.deepEqual(toolOkSame.parsed, {});
+
+      // PreToolUse with empty modelName on different/empty conv denied
+      const toolDenyOther = await runHook('PreToolUse', { conversationId: 'c-other', modelName: '', toolCall: { name: 'run_command' } }, hDataDir);
+      assert.equal(toolDenyOther.parsed.decision, 'deny');
+      const toolDenyNoConv = await runHook('PreToolUse', { modelName: '', toolCall: { name: 'run_command' } }, hDataDir);
+      assert.equal(toolDenyNoConv.parsed.decision, 'deny');
+
+      // Blackhole Worker + non-empty outbox: single timeout (no double cascade), finishes < 4.5s and blocks locally
+      const openSockets = new Set();
+      const bhServer = http.createServer((_req, _res) => {
+        // Intentionally never reply
+      });
+      bhServer.on('connection', (sock) => {
+        openSockets.add(sock);
+        sock.on('close', () => openSockets.delete(sock));
+      });
+      await new Promise((r) => bhServer.listen(0, '127.0.0.1', r));
+      try {
+        const bhPort = bhServer.address().port;
+        const bhDataDir = path.join(tmpRoot, 'bh-data');
+        fs.mkdirSync(bhDataDir, { recursive: true });
+        fs.writeFileSync(path.join(bhDataDir, 'config.json'), JSON.stringify({
+          role: 'member',
+          workerUrl: `http://127.0.0.1:${bhPort}`,
+          familyId: 'fam_hard',
+          memberId: hId,
+          displayName: '成员H',
+          token: hTok,
+          configuredAt: new Date().toISOString(),
+        }));
+        const cachedSt = JSON.parse(fs.readFileSync(path.join(hDataDir, 'state.json'), 'utf8'));
+        cachedSt.lastSuccessfulSyncAt = new Date(Date.now() - 2 * 60_000).toISOString();
+        fs.writeFileSync(path.join(bhDataDir, 'state.json'), JSON.stringify(cachedSt));
+        fs.writeFileSync(path.join(bhDataDir, 'outbox.jsonl'), JSON.stringify({
+          turnId: 'bh-t1',
+          bucket: 'thirdParty',
+          model: 'claude-opus-5.5',
+          inputTokens: 100,
+          outputTokens: 50,
+          costUnits: 300,
+          timestamp: new Date().toISOString(),
+        }) + '\n');
+
+        const t0 = Date.now();
+        const bhRes = await runHook('PreInvocation', { conversationId: 'c-bh', invocationNum: 0, modelName: 'claude-opus-5.5' }, bhDataDir);
+        const elapsedMs = Date.now() - t0;
+        assertStrictPreInvocationSchema(bhRes.parsed);
+        assert.equal(bhRes.parsed.terminationBehavior, 'terminate');
+        assert.ok(elapsedMs < 4500, `Expected single-timeout PreInvocation < 4500ms, got ${elapsedMs}ms`);
+      } finally {
+        for (const s of openSockets) s.destroy();
+        await new Promise((r) => bhServer.close(() => r()));
+      }
+
+      // Cross-member 0%-drop snapshot at T+30s must NOT wipe Member A's pendingCostUnits
+      const tBase = Date.parse('2026-12-26T08:00:00Z');
+      const rState = createInitialFamilyState({ familyId: 'fam_pending', familyName: '延迟归因测试', nowIso: new Date(tBase).toISOString() });
+      const rReset = '2026-12-31T00:00:00Z';
+      rState.pool.gemini.remainingFraction = 1.0;
+      rState.pool.gemini.cycleResetTime = rReset;
+      rState.members.m_master = {
+        memberId: 'm_master',
+        displayName: '母号',
+        role: 'master',
+        limits: { gemini: null, thirdParty: null },
+        buckets: { gemini: createEmptyBucketStats(), thirdParty: createEmptyBucketStats() },
+      };
+      rState.members.m_a = {
+        memberId: 'm_a',
+        displayName: '成员A',
+        role: 'member',
+        limits: { gemini: 60, thirdParty: 50 },
+        buckets: {
+          gemini: { ...createEmptyBucketStats(), pendingCostUnits: 10000, lastReportedAt: new Date(tBase).toISOString() },
+          thirdParty: createEmptyBucketStats(),
+        },
+      };
+      reconcileBucketSnapshot(rState, rState.members.m_master, 'gemini', { weeklyRemainingFraction: 1.0, weeklyResetTime: rReset }, new Date(tBase + 30_000).toISOString());
+      assert.equal(rState.members.m_a.buckets.gemini.pendingCostUnits, 10000, 'Cross-member 0%-drop at T+30s must keep pendingCostUnits');
+      reconcileBucketSnapshot(rState, rState.members.m_master, 'gemini', { weeklyRemainingFraction: 0.95, weeklyResetTime: rReset }, new Date(tBase + 60_000).toISOString());
+      assert.equal(rState.members.m_a.buckets.gemini.attributedUsedPct, 5, 'Drop at T+60s must attribute 100% to Member A');
+      assert.equal(rState.pool.gemini.unattributedUsedPct, 0, 'Expected 0% unattributed drop');
+      // Verify stale >5min pending IS cleared on 0%-drop
+      rState.members.m_a.buckets.gemini.pendingCostUnits = 5000;
+      rState.members.m_a.buckets.gemini.lastReportedAt = new Date(tBase).toISOString();
+      reconcileBucketSnapshot(rState, rState.members.m_master, 'gemini', { weeklyRemainingFraction: 0.95, weeklyResetTime: rReset }, new Date(tBase + 360_000).toISOString());
+      assert.equal(rState.members.m_a.buckets.gemini.pendingCostUnits, 0, 'Stale >5min pendingCostUnits should be cleared on 0%-drop');
+    } finally {
+      await hardMock.close();
+    }
+    logPass('7c. Interception hardening: unknown/auto fail-safe, PreToolUse context, single-timeout offline block, cross-member 5m pending grace');
+
+    // 7d. 4-hour pre-reset reminder & Shared Free Quota Pool E2E tests
+    const fpMock = await startMockWorkerServer();
+    try {
+      const gFar = new Date(Date.now() + 5 * 86400_000).toISOString();
+      const tFar = new Date(Date.now() + 5 * 86400_000).toISOString();
+      const tSoon = new Date(Date.now() + 2 * 3600_000).toISOString();
+      const fpInit = await api(fpMock.url, '/api/families/init', {
+        method: 'POST',
+        body: {
+          familyId: 'fam_fp',
+          familyName: '自由池测试组',
+          mode: 'shared_pool',
+          reserveFloorPct: { gemini: 10, thirdParty: 20 },
+          snapshot: {
+            gemini: { weeklyRemainingFraction: 1.0, weeklyResetTime: gFar },
+            thirdParty: { weeklyRemainingFraction: 1.0, weeklyResetTime: tFar },
+          },
+        },
+      });
+      const fpMasterTok = fpInit.data.masterToken;
+      const fpMasterId = fpInit.data.masterMemberId;
+
+      const fpInvA = await api(fpMock.url, '/api/families/fam_fp/invites', {
+        method: 'POST',
+        token: fpMasterTok,
+        body: { geminiWeeklyLimitPct: 24, thirdPartyWeeklyLimitPct: 50, maxUses: 1 },
+      });
+      const fpInvC = await api(fpMock.url, '/api/families/fam_fp/invites', {
+        method: 'POST',
+        token: fpMasterTok,
+        body: { geminiWeeklyLimitPct: 30, thirdPartyWeeklyLimitPct: 0, maxUses: 1 },
+      });
+      const fpJoinA = await api(fpMock.url, '/api/families/fam_fp/join', {
+        method: 'POST',
+        body: { inviteCode: fpInvA.data.invite.code, displayName: '成员A' },
+      });
+      const fpJoinC = await api(fpMock.url, '/api/families/fam_fp/join', {
+        method: 'POST',
+        body: { inviteCode: fpInvC.data.invite.code, displayName: '成员C' },
+      });
+      const fpTokA = fpJoinA.data.memberToken;
+      const fpIdA = fpJoinA.data.memberId;
+      const fpTokC = fpJoinC.data.memberToken;
+
+      // Attribute Member A: Gemini 25%/24% (blocked), 3P 50%/50% (would be blocked outside Free Pool)
+      await api(fpMock.url, '/api/families/fam_fp/report', {
+        method: 'POST',
+        token: fpTokA,
+        body: {
+          events: [
+            { turnId: 'fp-g1', bucket: 'gemini', costUnits: 2500, inputTokens: 1000, outputTokens: 100 },
+            { turnId: 'fp-t1', bucket: 'thirdParty', costUnits: 5000, inputTokens: 1000, outputTokens: 100 },
+          ],
+          snapshot: {
+            gemini: { weeklyRemainingFraction: 0.75, weeklyResetTime: gFar },
+            thirdParty: { weeklyRemainingFraction: 0.50, weeklyResetTime: tFar },
+          },
+        },
+      });
+
+      // Advance time perception: 3P now has 18% remaining (<= 20% floor) and resets in 2h (< 4h window)
+      const stRaw = await fpMock.storage.get('family_state_v1');
+      stRaw.pool.thirdParty.cycleResetTime = tSoon;
+      stRaw.pool.thirdParty.remainingFraction = 0.18;
+      await fpMock.storage.put('family_state_v1', stRaw);
+
+      // 1. Member A on claude-opus-5.5 -> allowed via Free Pool!
+      const authFpA = await api(fpMock.url, '/api/families/fam_fp/authorize', {
+        method: 'POST',
+        token: fpTokA,
+        body: { modelName: 'claude-opus-5.5' },
+      });
+      assert.equal(authFpA.data.allowed, true);
+      assert.equal(authFpA.data.code, 'OK_FREE_POOL');
+      assert.equal(authFpA.data.poolState.thirdParty.freePool.active, true);
+      assert.equal(authFpA.data.poolState.thirdParty.freePool.allocatedPct, 18);
+      assert.equal(authFpA.data.poolState.thirdParty.freePool.remainingPct, 18);
+      assert.equal(authFpA.data.poolState.thirdParty.resetNotice.active, true);
+      assert.equal(authFpA.data.poolState.gemini.freePool.active, false);
+
+      // Member A on gemini-4-neon -> STILL blocked!
+      const authFpAG = await api(fpMock.url, '/api/families/fam_fp/authorize', {
+        method: 'POST',
+        token: fpTokA,
+        body: { modelName: 'gemini-4-neon' },
+      });
+      assert.equal(authFpAG.data.allowed, false);
+      assert.equal(authFpAG.data.code, 'MEMBER_LIMIT_EXCEEDED');
+
+      // 2. Member C (limitPct = 0) allowed when freePoolAllowZeroCapMembers: true, blocked when false
+      const authCAllow = await api(fpMock.url, '/api/families/fam_fp/authorize', {
+        method: 'POST',
+        token: fpTokC,
+        body: { modelName: 'claude-opus-5.5' },
+      });
+      assert.equal(authCAllow.data.allowed, true);
+      assert.equal(authCAllow.data.code, 'OK_FREE_POOL');
+
+      await api(fpMock.url, '/api/families/fam_fp/policy', {
+        method: 'PATCH',
+        token: fpMasterTok,
+        body: { resetReleasePolicy: { freePoolAllowZeroCapMembers: false } },
+      });
+      const authCDeny = await api(fpMock.url, '/api/families/fam_fp/authorize', {
+        method: 'POST',
+        token: fpTokC,
+        body: { modelName: 'claude-opus-5.5' },
+      });
+      assert.equal(authCDeny.data.allowed, false);
+      assert.equal(authCDeny.data.code, 'BUCKET_FORBIDDEN');
+      await api(fpMock.url, '/api/families/fam_fp/policy', {
+        method: 'PATCH',
+        token: fpMasterTok,
+        body: { resetReleasePolicy: { freePoolAllowZeroCapMembers: true } },
+      });
+
+      // 3. Audit log has EXACTLY one free_pool_activated event for thirdParty
+      await api(fpMock.url, '/api/families/fam_fp/heartbeat', { method: 'POST', token: fpMasterTok, body: { status: 'active' } });
+      const fpAudit = await api(fpMock.url, '/api/families/fam_fp/audit', { token: fpMasterTok });
+      const fpEvents = fpAudit.data.events.filter((e) => e.type === 'free_pool_activated' && e.bucket === 'thirdParty');
+      assert.equal(fpEvents.length, 1, `Expected 1 free_pool_activated event, got ${fpEvents.length}`);
+
+      // 4. Hook PreInvocation emits 4h Free Pool reminder for BOTH Member A and Master, debounced on repeat
+      const fpDataA = path.join(tmpRoot, 'fp-member-a');
+      const fpDataM = path.join(tmpRoot, 'fp-master');
+      fs.mkdirSync(fpDataA, { recursive: true });
+      fs.mkdirSync(fpDataM, { recursive: true });
+      fs.writeFileSync(path.join(fpDataA, 'config.json'), JSON.stringify({
+        role: 'member',
+        workerUrl: fpMock.url,
+        familyId: 'fam_fp',
+        memberId: fpIdA,
+        displayName: '成员A',
+        token: fpTokA,
+        configuredAt: new Date().toISOString(),
+      }));
+      fs.writeFileSync(path.join(fpDataM, 'config.json'), JSON.stringify({
+        role: 'master',
+        workerUrl: fpMock.url,
+        familyId: 'fam_fp',
+        memberId: fpMasterId,
+        displayName: '母号',
+        token: fpMasterTok,
+        configuredAt: new Date().toISOString(),
+      }));
+      const masterFullState = await api(fpMock.url, '/api/families/fam_fp/state', { token: fpMasterTok });
+      fs.writeFileSync(path.join(fpDataM, 'state.json'), JSON.stringify({
+        lastSuccessfulSyncAt: new Date().toISOString(),
+        cachedPolicy: masterFullState.data.policy,
+        cachedPoolState: masterFullState.data.poolState,
+        cachedMemberState: masterFullState.data.memberState,
+        debouncedNotices: {},
+      }));
+
+      const noticeA1 = await runHook('PreInvocation', { conversationId: 'conv-fp-a', invocationNum: 0, modelName: 'claude-opus-5.5' }, fpDataA);
+      assertStrictPreInvocationSchema(noticeA1.parsed);
+      const textA1 = noticeA1.parsed.injectSteps?.[0]?.systemMessage?.metadata?.user_markdown || '';
+      assert.ok(textA1.includes('共享自由额度池') && textA1.includes('重置'), `Unexpected member notice: ${textA1}`);
+      const noticeA2 = await runHook('PreInvocation', { conversationId: 'conv-fp-a', invocationNum: 0, modelName: 'claude-opus-5.5' }, fpDataA);
+      assert.deepEqual(noticeA2.parsed, {});
+
+      const noticeM1 = await runHook('PreInvocation', { conversationId: 'conv-fp-m', invocationNum: 0, modelName: 'gemini-4-neon' }, fpDataM);
+      assertStrictPreInvocationSchema(noticeM1.parsed);
+      const textM1 = noticeM1.parsed.injectSteps?.[0]?.systemMessage?.metadata?.user_markdown || '';
+      assert.ok(textM1.includes('共享自由额度池') && textM1.includes('重置'), `Unexpected master notice: ${textM1}`);
+      const noticeM2 = await runHook('PreInvocation', { conversationId: 'conv-fp-m', invocationNum: 0, modelName: 'gemini-4-neon' }, fpDataM);
+      assert.deepEqual(noticeM2.parsed, {});
+
+      // 5. Paused member STILL blocked during Free Pool
+      await api(fpMock.url, `/api/families/fam_fp/members/${fpIdA}`, { method: 'PATCH', token: fpMasterTok, body: { paused: true } });
+      const authPaused = await api(fpMock.url, '/api/families/fam_fp/authorize', {
+        method: 'POST',
+        token: fpTokA,
+        body: { modelName: 'claude-opus-5.5' },
+      });
+      assert.equal(authPaused.data.allowed, false);
+      assert.equal(authPaused.data.code, 'MEMBER_PAUSED');
+      await api(fpMock.url, `/api/families/fam_fp/members/${fpIdA}`, { method: 'PATCH', token: fpMasterTok, body: { paused: false } });
+
+      // 6. freePoolIncludeReserveFloor: false deactivates Free Pool when 18% <= floor 20%
+      await api(fpMock.url, '/api/families/fam_fp/policy', {
+        method: 'PATCH',
+        token: fpMasterTok,
+        body: { resetReleasePolicy: { freePoolIncludeReserveFloor: false } },
+      });
+      const authNoFloorCapped = await api(fpMock.url, '/api/families/fam_fp/authorize', {
+        method: 'POST',
+        token: fpTokA,
+        body: { modelName: 'claude-opus-5.5' },
+      });
+      assert.equal(authNoFloorCapped.data.allowed, false);
+      assert.equal(authNoFloorCapped.data.code, 'MEMBER_LIMIT_EXCEEDED');
+      assert.equal(authNoFloorCapped.data.poolState.thirdParty.freePool.active, false);
+      // With spare personal limit (80%), Member A hits RESERVE_FLOOR_REACHED (18% <= 20%)
+      await api(fpMock.url, `/api/families/fam_fp/members/${fpIdA}`, {
+        method: 'PATCH',
+        token: fpMasterTok,
+        body: { thirdPartyWeeklyLimitPct: 80 },
+      });
+      const authNoFloor = await api(fpMock.url, '/api/families/fam_fp/authorize', {
+        method: 'POST',
+        token: fpTokA,
+        body: { modelName: 'claude-opus-5.5' },
+      });
+      assert.equal(authNoFloor.data.allowed, false);
+      assert.equal(authNoFloor.data.code, 'RESERVE_FLOOR_REACHED');
+      await api(fpMock.url, `/api/families/fam_fp/members/${fpIdA}`, {
+        method: 'PATCH',
+        token: fpMasterTok,
+        body: { thirdPartyWeeklyLimitPct: 50 },
+      });
+      await api(fpMock.url, '/api/families/fam_fp/policy', {
+        method: 'PATCH',
+        token: fpMasterTok,
+        body: { resetReleasePolicy: { freePoolIncludeReserveFloor: true } },
+      });
+
+      // 7. freePoolEnabled: false blocks Member A again while resetNotice stays active and Master sees reminder-only text
+      await api(fpMock.url, '/api/families/fam_fp/policy', {
+        method: 'PATCH',
+        token: fpMasterTok,
+        body: { resetReleasePolicy: { freePoolEnabled: false } },
+      });
+      const authFpOff = await api(fpMock.url, '/api/families/fam_fp/authorize', {
+        method: 'POST',
+        token: fpTokA,
+        body: { modelName: 'claude-opus-5.5' },
+      });
+      assert.equal(authFpOff.data.allowed, false);
+      assert.equal(authFpOff.data.code, 'MEMBER_LIMIT_EXCEEDED');
+      assert.equal(authFpOff.data.poolState.thirdParty.resetNotice.active, true);
+      const stMOff = JSON.parse(fs.readFileSync(path.join(fpDataM, 'state.json'), 'utf8'));
+      stMOff.cachedPolicy = authFpOff.data.policy;
+      stMOff.cachedPoolState = authFpOff.data.poolState;
+      fs.writeFileSync(path.join(fpDataM, 'state.json'), JSON.stringify(stMOff));
+      const noticeOnly = await runHook('PreInvocation', { conversationId: 'conv-notice-only', invocationNum: 0, modelName: 'gemini-4-neon' }, fpDataM);
+      assertStrictPreInvocationSchema(noticeOnly.parsed);
+      assert.ok(noticeOnly.parsed.injectSteps?.[0]?.systemMessage?.metadata?.user_markdown?.includes('周额度重置提醒'));
+
+      // 8. Re-enable Free Pool, consume 3% (0.18 -> 0.15) by Member A, then roll over 3P -> resets cleanly
+      await api(fpMock.url, '/api/families/fam_fp/policy', {
+        method: 'PATCH',
+        token: fpMasterTok,
+        body: { resetReleasePolicy: { freePoolEnabled: true } },
+      });
+      const fpUseRep = await api(fpMock.url, '/api/families/fam_fp/report', {
+        method: 'POST',
+        token: fpTokA,
+        body: {
+          events: [{ turnId: 'fp-use-1', bucket: 'thirdParty', costUnits: 1200, inputTokens: 800, outputTokens: 200 }],
+          snapshot: { thirdParty: { weeklyRemainingFraction: 0.15, weeklyResetTime: tSoon } },
+        },
+      });
+      assert.equal(fpUseRep.data.poolState.thirdParty.freePool.usedPct, 3);
+      assert.equal(fpUseRep.data.memberState.usage.thirdParty.freePoolUsedPct, 3);
+
+      const tNextWeek = new Date(Date.now() + 7 * 86400_000).toISOString();
+      const fpRoll = await api(fpMock.url, '/api/families/fam_fp/report', {
+        method: 'POST',
+        token: fpMasterTok,
+        body: { snapshot: { thirdParty: { weeklyRemainingFraction: 1.0, weeklyResetTime: tNextWeek } } },
+      });
+      assert.deepEqual(fpRoll.data.rollovers, ['thirdParty']);
+      assert.equal(fpRoll.data.poolState.thirdParty.freePool.active, false);
+      assert.equal(fpRoll.data.poolState.thirdParty.freePool.usedPct, 0);
+      const fpAfterRoll = await api(fpMock.url, '/api/families/fam_fp/state', { token: fpMasterTok });
+      const rolledA = fpAfterRoll.data.members.find((m) => m.memberId === fpIdA);
+      assert.equal(rolledA.usage.thirdParty.attributedUsedPct, 0);
+      assert.equal(rolledA.usage.thirdParty.freePoolUsedPct, 0);
+    } finally {
+      await fpMock.close();
+    }
+    logPass('7d. 4-hour pre-reset reminder & Shared Free Quota Pool E2E: override, zero-cap toggle, floor toggle, pause, dedup, rollover');
 
     // 8. Syntax check Cloudflare Worker entrypoint via node --check
     for (const rel of ['cloudflare-worker/src/attribution.js', 'cloudflare-worker/src/core.js', 'cloudflare-worker/src/familyDO.js', 'cloudflare-worker/src/index.js']) {

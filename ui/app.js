@@ -4,7 +4,7 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 
-const app = new App({ name: 'Family Quota Guard', version: '1.2.0' }, {});
+const app = new App({ name: 'Family Quota Guard', version: '1.3.0' }, {});
 
 const uiState = {
   data: null,
@@ -180,12 +180,18 @@ function renderPoolCard(title, poolBucket, mode, opts = {}) {
   const bucketKey = opts.bucketKey || '';
   const isThisArbOpen = uiState.arbitrate.open && uiState.arbitrate.bucket === bucketKey;
 
-  const fillCls = rem !== null && floor > 0 && rem <= floor ? 'danger' : (used !== null ? barClass(used) : '');
+  const fillCls = b.freePool?.active ? '' : (rem !== null && floor > 0 && rem <= floor ? 'danger' : (used !== null ? barClass(used) : ''));
+  const statusTag = b.freePool?.active
+    ? '<span class="fqg-badge ok">自由池开放中</span>'
+    : (b.resetNotice?.active ? '<span class="fqg-badge warn">即将重置</span>' : '');
 
   return `
     <div class="fqg-card">
       <div class="fqg-card-head">
-        <h3 class="fqg-card-title">${esc(title)}</h3>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <h3 class="fqg-card-title">${esc(title)}</h3>
+          ${statusTag}
+        </div>
         <span class="fqg-muted">${b.cycleResetTime ? `重置：${esc(fmtCountdown(b.cycleResetTime))}` : '等待采集快照'}</span>
       </div>
       <div class="fqg-split">
@@ -200,7 +206,7 @@ function renderPoolCard(title, poolBucket, mode, opts = {}) {
         ${mode === 'shared_pool' && floor > 0 ? `<div class="fqg-bar-marker" style="left:${floorMarkerLeft}%"></div>` : ''}
       </div>
       <div class="fqg-row-meta" style="align-items:center;">
-        <span>${mode === 'shared_pool' ? `母号预留底线：${fmtPct(floor)}` : '独立额度模式'}</span>
+        <span>${b.freePool?.active ? `自由池剩余 ${fmtPct(b.freePool.remainingPct)}` : (mode === 'shared_pool' ? `母号预留底线：${fmtPct(floor)}` : '独立额度模式')}</span>
         ${unattr > 0 ? `
           <span class="fqg-actions" style="gap:6px;">
             <span class="fqg-unattr-chip">未归因：${fmtPct(unattr)}</span>
@@ -409,6 +415,63 @@ function renderArbitrationPanel(data) {
   `;
 }
 
+function renderResetFreePoolSection(data) {
+  const pool = data?.poolState || {};
+  const entries = [
+    { key: 'gemini', label: 'Gemini 周额度', b: pool.gemini },
+    { key: 'thirdParty', label: 'Claude / GPT 3P 周额度', b: pool.thirdParty },
+  ].filter((x) => x.b);
+
+  const freeBuckets = entries.filter((x) => x.b?.freePool?.active);
+  const noticeOnlyBuckets = entries.filter((x) => x.b?.resetNotice?.active && !x.b?.freePool?.active);
+  const parts = [];
+
+  if (freeBuckets.length > 0) {
+    parts.push(`
+      <div class="fqg-card fqg-freepool-card">
+        <div class="fqg-card-head">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <h3 class="fqg-card-title">🎉 共享自由额度池已开放</h3>
+            <span class="fqg-badge ok">全员可用 · 不限个人周阈值</span>
+          </div>
+          <span class="fqg-muted">周期重置后自动恢复常规阈值</span>
+        </div>
+        <div class="fqg-freepool-grid">
+          ${freeBuckets.map(({ label, b }) => {
+            const fp = b.freePool || {};
+            const rem = typeof fp.remainingPct === 'number' ? fp.remainingPct : b.remainingPct;
+            const alloc = typeof fp.allocatedPct === 'number' ? fp.allocatedPct : rem;
+            const used = Number(fp.usedPct || 0);
+            return `
+              <div class="fqg-freepool-item">
+                <div class="fqg-split">
+                  <strong>${esc(label)}</strong>
+                  <span class="fqg-muted">重置：${esc(fmtCountdown(b.cycleResetTime))}</span>
+                </div>
+                <div class="fqg-row-meta" style="margin-top:4px;">
+                  <span>已分配：<strong>${fmtPct(alloc)}</strong></span>
+                  <span>剩余自由额度：<strong>${fmtPct(rem)}</strong></span>
+                  <span>自由池已消耗：<strong>${fmtPct(used)}</strong></span>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </div>
+    `);
+  }
+
+  for (const { label, b } of noticeOnlyBuckets) {
+    parts.push(`
+      <div class="fqg-banner">
+        ⏰ 周额度重置提醒：<strong>${esc(label)}</strong> 将在 <strong>${esc(fmtCountdown(b.cycleResetTime))}</strong> 重置（当前剩余 ${fmtPct(b.remainingPct)}），请合理安排使用避免过期浪费。
+      </div>
+    `);
+  }
+
+  return parts.join('');
+}
+
 function renderUpdateBanner(data) {
   const meta = data?.updateMeta;
   if (!meta?.hasUpdate) return '';
@@ -437,7 +500,7 @@ function renderSetupView() {
         </div>
       </div>
       <div class="fqg-actions">
-        <span class="fqg-badge">${esc(fmtVersion(uiState.data?.pluginVersion || '1.2.0'))}</span>
+        <span class="fqg-badge">${esc(fmtVersion(uiState.data?.pluginVersion || '1.3.0'))}</span>
         <button class="fqg-btn small" data-action="check-update" ${uiState.busy ? 'disabled' : ''}>检查更新</button>
         <span class="fqg-badge warn">未配置</span>
       </div>
@@ -690,6 +753,13 @@ function renderMasterPolicy(data) {
   const p = data.policy || {};
   const floor = p.reserveFloorPct || { gemini: 20, thirdParty: 20 };
   const off = p.offlinePolicy || { mode: 'grace_strict', graceMinutes: 10 };
+  const rel = p.resetReleasePolicy || {
+    noticeHoursBeforeReset: 4,
+    freePoolEnabled: true,
+    freePoolHoursBeforeReset: 4,
+    freePoolIncludeReserveFloor: true,
+    freePoolAllowZeroCapMembers: true,
+  };
   const events = data.events || [];
   const anomalies = data.anomalies || [];
   const history = data.history || [];
@@ -729,11 +799,33 @@ function renderMasterPolicy(data) {
           <label>宽限时间（分钟）</label>
           <input id="p-grace-min" type="number" min="0" max="1440" class="fqg-input" value="${off.graceMinutes ?? 10}" />
         </div>
+        <div class="fqg-field">
+          <label>周额度重置前消息提示（小时，0=关闭）</label>
+          <input id="p-notice-hours" type="number" min="0" max="48" step="0.5" class="fqg-input" value="${rel.noticeHoursBeforeReset ?? 4}" />
+        </div>
+        <div class="fqg-field">
+          <label>共享自由额度池开启时机（重置前小时）</label>
+          <input id="p-freepool-hours" type="number" min="0" max="48" step="0.5" class="fqg-input" value="${rel.freePoolHoursBeforeReset ?? 4}" />
+        </div>
       </div>
-      <label style="display:flex;align-items:center;gap:6px;margin-bottom:10px;font-size:12px;color:var(--fg-2);cursor:pointer;">
-        <input id="p-master-self-block" type="checkbox" ${p.allowMasterSelfBlock ? 'checked' : ''} />
-        允许母号也受自身设置的成员阈值限制（预留底线仍只拦子成员）
-      </label>
+      <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:10px;font-size:12px;color:var(--fg-2);">
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <input id="p-freepool-enabled" type="checkbox" ${rel.freePoolEnabled !== false ? 'checked' : ''} />
+          临近重置时自动将剩余额度分配至「共享自由额度池」（全员可用）
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <input id="p-freepool-floor" type="checkbox" ${rel.freePoolIncludeReserveFloor !== false ? 'checked' : ''} />
+          自由额度池同时释放母号预留底线
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <input id="p-freepool-zerocap" type="checkbox" ${rel.freePoolAllowZeroCapMembers !== false ? 'checked' : ''} />
+          允许个人上限设为 0% 的成员使用自由额度池
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <input id="p-master-self-block" type="checkbox" ${p.allowMasterSelfBlock ? 'checked' : ''} />
+          允许母号也受自身设置的成员阈值限制（预留底线仍只拦子成员）
+        </label>
+      </div>
       <button class="fqg-btn primary" data-action="save-policy" ${uiState.busy ? 'disabled' : ''}>保存全局策略</button>
     </div>
 
@@ -817,7 +909,7 @@ function renderMasterView(data) {
         </div>
       </div>
       <div class="fqg-actions">
-        <span class="fqg-badge">${esc(fmtVersion(data.pluginVersion || '1.2.0'))}</span>
+        <span class="fqg-badge">${esc(fmtVersion(data.pluginVersion || '1.3.0'))}</span>
         <button class="fqg-btn small" data-action="check-update" ${uiState.busy ? 'disabled' : ''}>检查更新</button>
         <span class="fqg-badge info">母号管理</span>
         <span class="fqg-badge">${p.mode === 'individual' ? '独立额度' : '共享周额度池'}</span>
@@ -827,6 +919,7 @@ function renderMasterView(data) {
     </div>
 
     ${renderUpdateBanner(data)}
+    ${renderResetFreePoolSection(data)}
     ${uiState.error ? `<div class="fqg-banner danger">${esc(uiState.error)}</div>` : ''}
     ${data.syncMeta?.lastSyncError ? `<div class="fqg-banner">同步警告：${esc(data.syncMeta.lastSyncError)}</div>` : ''}
     ${recentAnom ? `
@@ -874,10 +967,15 @@ function renderMemberView(data) {
   const gRatio = typeof gLim === 'number' && gLim > 0 ? Math.min(100, (g.usedPct / gLim) * 100) : Math.min(100, g.usedPct || 0);
   const tRatio = typeof tLim === 'number' && tLim > 0 ? Math.min(100, (t.usedPct / tLim) * 100) : Math.min(100, t.usedPct || 0);
 
+  const gFree = Boolean(pool.gemini?.freePool?.active);
+  const tFree = Boolean(pool.thirdParty?.freePool?.active);
+  const anyFree = gFree || tFree;
+
   let statusBadge = '<span class="fqg-badge ok">正常使用</span>';
   if (!decision.allowed) statusBadge = '<span class="fqg-badge danger">已超额拦截</span>';
   else if (self.paused) statusBadge = '<span class="fqg-badge danger">已暂停</span>';
   else if (decision.inOfflineGrace) statusBadge = `<span class="fqg-badge warn">离线宽限中 (${decision.graceRemainingMinutes ?? 0}分钟)</span>`;
+  else if (anyFree) statusBadge = '<span class="fqg-badge ok">自由额度池开放中</span>';
 
   const disconnectKey = 'disconnect';
 
@@ -891,7 +989,7 @@ function renderMemberView(data) {
         </div>
       </div>
       <div class="fqg-actions">
-        <span class="fqg-badge">${esc(fmtVersion(data.pluginVersion || '1.2.0'))}</span>
+        <span class="fqg-badge">${esc(fmtVersion(data.pluginVersion || '1.3.0'))}</span>
         <button class="fqg-btn small" data-action="check-update" ${uiState.busy ? 'disabled' : ''}>检查更新</button>
         ${statusBadge}
         <button class="fqg-btn small primary" data-action="sync-now" ${uiState.busy ? 'disabled' : ''}>${uiState.busy ? '同步中...' : '立即同步'}</button>
@@ -900,6 +998,7 @@ function renderMemberView(data) {
     </div>
 
     ${renderUpdateBanner(data)}
+    ${renderResetFreePoolSection(data)}
     ${uiState.error ? `<div class="fqg-banner danger">${esc(uiState.error)}</div>` : ''}
     ${!decision.allowed ? `<div class="fqg-banner danger">${esc(decision.reason)}</div>` : ''}
     ${decision.inOfflineGrace ? `<div class="fqg-banner">当前无法连接同步服务，已进入离线宽限模式（约剩余 ${decision.graceRemainingMinutes ?? 0} 分钟）。</div>` : ''}
@@ -907,12 +1006,15 @@ function renderMemberView(data) {
     <div class="fqg-grid">
       <div class="fqg-card">
         <div class="fqg-card-head">
-          <h3 class="fqg-card-title">我的 Gemini 周额度</h3>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <h3 class="fqg-card-title">我的 Gemini 周额度</h3>
+            ${gFree ? '<span class="fqg-badge ok">自由池开放中</span>' : ''}
+          </div>
           <span class="fqg-muted">上限：${fmtLimit(gLim)}</span>
         </div>
         <div class="fqg-metric-big">${fmtPct(g.usedPct || 0)}</div>
         <div class="fqg-bar-wrap">
-          <div class="fqg-bar-fill ${g.blocked ? 'danger' : barClass(gRatio)}" style="width:${gLim === 0 ? 100 : gRatio}%"></div>
+          <div class="fqg-bar-fill ${gFree ? '' : (g.blocked ? 'danger' : barClass(gRatio))}" style="width:${gLim === 0 ? 100 : gRatio}%"></div>
         </div>
         <div class="fqg-row-meta">
           <span>重置：${esc(fmtCountdown(pool.gemini?.cycleResetTime))}</span>
@@ -923,12 +1025,15 @@ function renderMemberView(data) {
 
       <div class="fqg-card">
         <div class="fqg-card-head">
-          <h3 class="fqg-card-title">我的 Claude / GPT 3P 周额度</h3>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <h3 class="fqg-card-title">我的 Claude / GPT 3P 周额度</h3>
+            ${tFree ? '<span class="fqg-badge ok">自由池开放中</span>' : ''}
+          </div>
           <span class="fqg-muted">上限：${fmtLimit(tLim)}</span>
         </div>
         <div class="fqg-metric-big">${fmtPct(t.usedPct || 0)}</div>
         <div class="fqg-bar-wrap">
-          <div class="fqg-bar-fill ${t.blocked ? 'danger' : barClass(tRatio)}" style="width:${tLim === 0 ? 100 : tRatio}%"></div>
+          <div class="fqg-bar-fill ${tFree ? '' : (t.blocked ? 'danger' : barClass(tRatio))}" style="width:${tLim === 0 ? 100 : tRatio}%"></div>
         </div>
         <div class="fqg-row-meta">
           <span>重置：${esc(fmtCountdown(pool.thirdParty?.cycleResetTime))}</span>
@@ -1068,6 +1173,13 @@ root.addEventListener('click', async (ev) => {
         offlinePolicy: {
           mode: document.getElementById('p-offline-mode').value,
           graceMinutes: Number(document.getElementById('p-grace-min').value || 0),
+        },
+        resetReleasePolicy: {
+          noticeHoursBeforeReset: Number(document.getElementById('p-notice-hours').value || 0),
+          freePoolHoursBeforeReset: Number(document.getElementById('p-freepool-hours').value || 0),
+          freePoolEnabled: document.getElementById('p-freepool-enabled').checked,
+          freePoolIncludeReserveFloor: document.getElementById('p-freepool-floor').checked,
+          freePoolAllowZeroCapMembers: document.getElementById('p-freepool-zerocap').checked,
         },
         allowMasterSelfBlock: document.getElementById('p-master-self-block').checked,
       });

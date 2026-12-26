@@ -10,9 +10,14 @@ import {
   saveState,
 } from '../src/config.mjs';
 import { applyServerStateSnapshot } from '../src/manager.mjs';
-import { evaluateLocalDecision } from '../src/policyEngine.mjs';
+import { collectResetNotices, evaluateLocalDecision } from '../src/policyEngine.mjs';
 import { createSyncClient, SyncHttpError } from '../src/syncClient.mjs';
-import { extractNewTranscriptEvents, pruneCursors } from '../src/transcriptParser.mjs';
+import {
+  extractNewTranscriptEvents,
+  pruneCursors,
+  readLatestTranscriptModel,
+  resolveModelBucketStrict,
+} from '../src/transcriptParser.mjs';
 import { triggerBackgroundRefresh } from '../src/usageCollector.mjs';
 
 function readStdin() {
@@ -57,10 +62,135 @@ function subtractConfirmedPending(state, events, confirmedSet) {
   }
 }
 
-async function handleSessionStart(dataDir) {
+function computeResidualPending(localPending, outboxEvents) {
+  const res = {
+    gemini: {
+      costUnits: Number(localPending?.gemini?.costUnits || 0),
+      tokens: Number(localPending?.gemini?.tokens || 0),
+    },
+    thirdParty: {
+      costUnits: Number(localPending?.thirdParty?.costUnits || 0),
+      tokens: Number(localPending?.thirdParty?.tokens || 0),
+    },
+  };
+  for (const evt of outboxEvents || []) {
+    const b = evt?.bucket === 'thirdParty' ? 'thirdParty' : 'gemini';
+    res[b].costUnits = Math.max(0, res[b].costUnits - (Number(evt?.costUnits) || 0));
+    res[b].tokens = Math.max(0, res[b].tokens - (Number(evt?.inputTokens || 0) + Number(evt?.outputTokens || 0)));
+  }
+  return res;
+}
+
+function zeroLocalPending(state) {
+  state.localOfflinePending = {
+    gemini: { costUnits: 0, tokens: 0 },
+    thirdParty: { costUnits: 0, tokens: 0 },
+  };
+}
+
+function resolveEffectiveModel(payload, state, nowMs, { allowLastContext = false } = {}) {
+  const rawModel = payload?.modelName ? String(payload.modelName).trim() : '';
+  const strict = resolveModelBucketStrict(rawModel);
+  if (strict !== 'unknown') {
+    return { modelName: rawModel, bucket: strict };
+  }
+  const latestModel = readLatestTranscriptModel(payload?.transcriptPath);
+  if (latestModel) {
+    const latestStrict = resolveModelBucketStrict(latestModel);
+    if (latestStrict !== 'unknown') {
+      return { modelName: latestModel, bucket: latestStrict };
+    }
+  }
+  if (
+    allowLastContext &&
+    payload?.conversationId &&
+    state?.lastInvocationContext &&
+    state.lastInvocationContext.conversationId === payload.conversationId
+  ) {
+    const ctxMs = state.lastInvocationContext.updatedAt ? Date.parse(state.lastInvocationContext.updatedAt) : NaN;
+    const ctxBucket = state.lastInvocationContext.bucket;
+    if (
+      Number.isFinite(ctxMs) &&
+      nowMs - ctxMs <= 10 * 60_000 &&
+      (ctxBucket === 'gemini' || ctxBucket === 'thirdParty')
+    ) {
+      return {
+        modelName: state.lastInvocationContext.modelName || rawModel,
+        bucket: ctxBucket,
+      };
+    }
+  }
+  return { modelName: rawModel, bucket: undefined };
+}
+
+function emitPendingNotices(dataDir, state, { conversationId, nowMs, decision }) {
+  const existing = state.debouncedNotices && typeof state.debouncedNotices === 'object' ? state.debouncedNotices : {};
+  const newEntries = [];
+  const messages = [];
+
+  const convKey = conversationId || 'global';
+  const resetNotices = collectResetNotices({ state, nowMs });
+  for (const n of resetNotices) {
+    const key = `reset_notice:${convKey}:${n.bucket}:${n.cycleResetTime || 'unknown'}`;
+    if (!existing[key]) {
+      newEntries.push(key);
+      messages.push(n.message);
+    }
+  }
+
+  if (decision?.inOfflineGrace && conversationId) {
+    const key = `${conversationId}:offline_grace`;
+    if (!existing[key]) {
+      const minsLeft = decision.graceRemainingMinutes ?? 0;
+      newEntries.push(key);
+      messages.push(`⚠️ Family Quota Guard：当前无法连接家庭组同步服务，已进入离线宽限模式（约剩余 ${minsLeft} 分钟，超时将自动拦截）。`);
+    }
+  }
+
+  if (messages.length === 0) {
+    return {};
+  }
+
+  const cutoff = nowMs - 7 * 86400_000;
+  const pruned = {};
+  for (const [k, v] of Object.entries(existing)) {
+    const ts = Date.parse(v);
+    if (Number.isFinite(ts) && ts >= cutoff) pruned[k] = v;
+  }
+  const nowIso = new Date(nowMs).toISOString();
+  for (const k of newEntries) {
+    pruned[k] = nowIso;
+  }
+  state.debouncedNotices = pruned;
+  saveState(dataDir, state);
+
+  const combinedText = messages.join('\n\n');
+  return {
+    injectSteps: [
+      {
+        systemMessage: {
+          systemMessage: combinedText,
+          metadata: {
+            user_markdown: combinedText,
+          },
+        },
+      },
+    ],
+  };
+}
+
+async function handleSessionStart(payload, dataDir) {
   const config = loadConfig(dataDir);
   if (config.role !== 'unconfigured' && config.workerUrl && config.token) {
     triggerBackgroundRefresh(dataDir, { minIntervalMs: 10000 });
+    if (payload?.conversationId) {
+      const state = loadState(dataDir);
+      return emitPendingNotices(dataDir, state, {
+        conversationId: payload.conversationId,
+        nowMs: Date.now(),
+        decision: null,
+      });
+    }
   }
   return {};
 }
@@ -73,8 +203,10 @@ async function handlePreInvocation(payload, dataDir) {
 
   const state = loadState(dataDir);
   const invocationNum = Number(payload.invocationNum ?? 0);
-  const modelName = payload.modelName || '';
   const nowMs = Date.now();
+  const { modelName: effectiveModelName, bucket: resolvedBucket } = resolveEffectiveModel(payload, state, nowMs, {
+    allowLastContext: false,
+  });
 
   // Seed cursor for existing conversations so pre-join historical steps are never imported.
   if (
@@ -100,45 +232,58 @@ async function handlePreInvocation(payload, dataDir) {
     if (invocationNum === 0 && isStale) {
       triggerBackgroundRefresh(dataDir, { minIntervalMs: 30000 });
     }
+    if (invocationNum === 0) {
+      return emitPendingNotices(dataDir, state, {
+        conversationId: payload.conversationId || '',
+        nowMs,
+        decision: null,
+      });
+    }
     return {};
   }
 
   let isOffline = false;
   let serverAuthChecked = false;
+  const shouldSync =
+    (invocationNum === 0 && isStale) ||
+    (invocationNum > 0 && (!Number.isFinite(lastOkMs) || nowMs - lastOkMs >= 60_000));
 
-  if (invocationNum === 0 && isStale) {
+  if (shouldSync) {
     const client = createSyncClient(config);
     state.lastSyncAttemptAt = new Date(nowMs).toISOString();
     try {
       const outbox = readOutbox(dataDir, 20);
       if (outbox.length > 0) {
-        try {
-          const rep = await client.report({
-            events: outbox,
-            fromHook: true,
-            modelName,
-            clientVersion: PLUGIN_VERSION,
-          }, 2200);
-          const confirmed = new Set([...(rep.acceptedTurnIds || []), ...(rep.duplicateTurnIds || [])]);
-          if (confirmed.size > 0) {
-            pruneOutboxByTurnIds(dataDir, confirmed);
-            subtractConfirmedPending(state, outbox, confirmed);
+        const residualPending = computeResidualPending(state.localOfflinePending, outbox);
+        const rep = await client.report({
+          events: outbox,
+          fromHook: true,
+          modelName: effectiveModelName,
+          bucket: resolvedBucket,
+          offlinePending: residualPending,
+          clientVersion: PLUGIN_VERSION,
+        }, 2400);
+        const confirmed = new Set([...(rep.acceptedTurnIds || []), ...(rep.duplicateTurnIds || [])]);
+        if (confirmed.size > 0) {
+          pruneOutboxByTurnIds(dataDir, confirmed);
+          subtractConfirmedPending(state, outbox, confirmed);
+          if (readOutbox(dataDir, 1).length === 0) {
+            zeroLocalPending(state);
           }
-          applyServerStateSnapshot(state, rep);
-        } catch (repErr) {
-          if (repErr instanceof SyncHttpError && repErr.authError) throw repErr;
-          // fall through to authorize call
         }
+        applyServerStateSnapshot(state, rep);
+        serverAuthChecked = true;
+      } else {
+        const authRes = await client.authorize({
+          modelName: effectiveModelName,
+          bucket: resolvedBucket,
+          clientTime: new Date(nowMs).toISOString(),
+          hookVersion: PLUGIN_VERSION,
+          offlinePending: state.localOfflinePending,
+        }, 2400);
+        applyServerStateSnapshot(state, authRes);
+        serverAuthChecked = true;
       }
-
-      const authRes = await client.authorize({
-        modelName,
-        clientTime: new Date(nowMs).toISOString(),
-        hookVersion: PLUGIN_VERSION,
-        offlinePending: state.localOfflinePending,
-      }, 2500);
-      applyServerStateSnapshot(state, authRes);
-      serverAuthChecked = true;
       saveState(dataDir, state);
     } catch (err) {
       state.lastSyncError = err?.message || String(err);
@@ -154,21 +299,30 @@ async function handlePreInvocation(payload, dataDir) {
     isOffline = true;
   }
 
-  // If server explicitly denied this model/bucket on fresh authorize, respect it immediately
+  // Evaluate locally against freshly synced (or cached/offline) state.
   const decision = evaluateLocalDecision({
     config,
     state,
-    modelName,
+    modelName: effectiveModelName,
+    bucket: resolvedBucket,
     nowMs,
     isOffline: serverAuthChecked ? false : isOffline,
   });
 
-  // Update cachedDecision for fast PreToolUse enforcement
+  // Update cachedDecision and lastInvocationContext for fast PreToolUse enforcement
   state.cachedDecision = decision;
+  if (decision.allowed && (decision.bucket === 'gemini' || decision.bucket === 'thirdParty')) {
+    state.lastInvocationContext = {
+      conversationId: payload.conversationId || '',
+      bucket: decision.bucket,
+      modelName: effectiveModelName,
+      updatedAt: new Date(nowMs).toISOString(),
+    };
+  }
   saveState(dataDir, state);
 
   if (!decision.allowed) {
-    appendHookLog(dataDir, `PreInvocation BLOCK [${decision.code}] conv=${payload.conversationId || ''} model=${modelName}`);
+    appendHookLog(dataDir, `PreInvocation BLOCK [${decision.code}] conv=${payload.conversationId || ''} model=${effectiveModelName}`);
     return {
       injectSteps: [
         {
@@ -181,34 +335,12 @@ async function handlePreInvocation(payload, dataDir) {
     };
   }
 
-  // One-time debounced warning if operating inside offline grace period
-  if (decision.inOfflineGrace && invocationNum === 0 && payload.conversationId) {
-    const noticeKey = `${payload.conversationId}:offline_grace`;
-    if (!state.debouncedNotices[noticeKey]) {
-      const cutoff = nowMs - 7 * 86400_000;
-      const pruned = {};
-      for (const [k, v] of Object.entries(state.debouncedNotices || {})) {
-        const ts = Date.parse(v);
-        if (Number.isFinite(ts) && ts >= cutoff) pruned[k] = v;
-      }
-      pruned[noticeKey] = new Date(nowMs).toISOString();
-      state.debouncedNotices = pruned;
-      saveState(dataDir, state);
-      const minsLeft = decision.graceRemainingMinutes ?? 0;
-      const warnText = `⚠️ Family Quota Guard：当前无法连接家庭组同步服务，已进入离线宽限模式（约剩余 ${minsLeft} 分钟，超时将自动拦截）。`;
-      return {
-        injectSteps: [
-          {
-            systemMessage: {
-              systemMessage: warnText,
-              metadata: {
-                user_markdown: warnText,
-              },
-            },
-          },
-        ],
-      };
-    }
+  if (invocationNum === 0) {
+    return emitPendingNotices(dataDir, state, {
+      conversationId: payload.conversationId || '',
+      nowMs,
+      decision,
+    });
   }
 
   return {};
@@ -234,10 +366,14 @@ async function handlePreToolUse(payload, dataDir) {
   const nowMs = Date.now();
   const lastOkMs = state.lastSuccessfulSyncAt ? Date.parse(state.lastSuccessfulSyncAt) : NaN;
   const isOffline = Boolean(state.lastSyncError) && (!Number.isFinite(lastOkMs) || nowMs - lastOkMs > 60_000);
+  const { modelName: effectiveModelName, bucket: resolvedBucket } = resolveEffectiveModel(payload, state, nowMs, {
+    allowLastContext: true,
+  });
   const decision = evaluateLocalDecision({
     config,
     state,
-    modelName: payload.modelName || '',
+    modelName: effectiveModelName,
+    bucket: resolvedBucket,
     nowMs,
     isOffline,
   });
@@ -298,11 +434,14 @@ async function handlePostInvocation(payload, dataDir) {
       fromHook: true,
       modelName: payload.modelName || '',
       clientVersion: PLUGIN_VERSION,
-    }, 1200);
+    }, 2800);
     const confirmed = new Set([...(rep.acceptedTurnIds || []), ...(rep.duplicateTurnIds || [])]);
     if (confirmed.size > 0) {
       pruneOutboxByTurnIds(dataDir, confirmed);
       subtractConfirmedPending(state, batch, confirmed);
+      if (readOutbox(dataDir, 1).length === 0) {
+        zeroLocalPending(state);
+      }
     }
     applyServerStateSnapshot(state, rep);
     saveState(dataDir, state);
@@ -366,7 +505,7 @@ async function main() {
   try {
     switch (eventName) {
       case 'SessionStart':
-        result = await handleSessionStart(dataDir);
+        result = await handleSessionStart(payload, dataDir);
         break;
       case 'PreInvocation':
         result = await handlePreInvocation(payload, dataDir);

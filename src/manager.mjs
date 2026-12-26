@@ -13,7 +13,11 @@ import {
   saveState,
   summarizeConfigForModel,
 } from './config.mjs';
-import { evaluateLocalDecision } from './policyEngine.mjs';
+import {
+  computeBucketResetWindow,
+  evaluateLocalDecision,
+  normalizeResetReleasePolicy,
+} from './policyEngine.mjs';
 import { createSyncClient, SyncHttpError } from './syncClient.mjs';
 import { applyHotUpdate, checkForUpdate, UPDATE_CHECK_INTERVAL_MS } from './updater.mjs';
 import { collectAgyUsage } from './usageCollector.mjs';
@@ -47,14 +51,54 @@ export class QuotaManager {
     const config = loadConfig(this.dataDir);
     const state = loadState(this.dataDir);
     const outboxCount = readOutbox(this.dataDir, 1000).length;
-    const isOffline = Boolean(state.lastSyncError) && (!state.lastSuccessfulSyncAt || Date.now() - Date.parse(state.lastSuccessfulSyncAt) > 60_000);
-    const decision = evaluateLocalDecision({ config, state, isOffline });
+    const nowMs = Date.now();
+    const isOffline = Boolean(state.lastSyncError) && (!state.lastSuccessfulSyncAt || nowMs - Date.parse(state.lastSuccessfulSyncAt) > 60_000);
+    const decision = evaluateLocalDecision({ config, state, nowMs, isOffline });
+    const policy = state.cachedPolicy
+      ? { ...state.cachedPolicy, resetReleasePolicy: normalizeResetReleasePolicy(state.cachedPolicy) }
+      : null;
+    let poolState = null;
+    if (state.cachedPoolState) {
+      poolState = {};
+      for (const b of ['gemini', 'thirdParty']) {
+        const p = state.cachedPoolState[b];
+        if (!p) continue;
+        const win = computeBucketResetWindow(p, policy || {}, b, nowMs);
+        const prevFree = p.freePool || {};
+        const allocatedPct = win.inFreePoolWindow
+          ? (typeof prevFree.allocatedPct === 'number' && prevFree.allocatedPct > 0
+              ? prevFree.allocatedPct
+              : win.freePoolRemainingPct)
+          : 0;
+        poolState[b] = {
+          ...p,
+          freePool: {
+            ...prevFree,
+            enabled: win.freePoolEnabled,
+            active: win.freePoolActive,
+            hoursBeforeReset: win.freePoolHoursBeforeReset,
+            msUntilReset: win.msUntilReset,
+            allocatedPct,
+            remainingPct: win.freePoolActive ? win.freePoolRemainingPct : 0,
+            usedPct: win.inFreePoolWindow ? (prevFree.usedPct || 0) : 0,
+            includeReserveFloor: win.freePoolIncludeReserveFloor,
+            allowZeroCapMembers: win.freePoolAllowZeroCapMembers,
+            enteredAt: win.inFreePoolWindow ? (prevFree.enteredAt || null) : null,
+          },
+          resetNotice: {
+            hoursBeforeReset: win.noticeHoursBeforeReset,
+            active: win.noticeActive,
+            msUntilReset: win.msUntilReset,
+          },
+        };
+      }
+    }
     return {
       pluginVersion: getCurrentPluginVersion(),
       configured: config.role !== 'unconfigured' && Boolean(config.workerUrl && config.token),
       config: summarizeConfigForModel(config),
-      policy: state.cachedPolicy,
-      poolState: state.cachedPoolState,
+      policy,
+      poolState,
       memberState: state.cachedMemberState,
       decision,
       members: config.role === 'master' ? (state.cachedMembers || []) : [],
@@ -99,6 +143,13 @@ export class QuotaManager {
       mode: fullStatus.policy?.mode || null,
       reserveFloorPct: fullStatus.policy?.reserveFloorPct || null,
       offlinePolicy: fullStatus.policy?.offlinePolicy || null,
+      resetReleasePolicy: fullStatus.policy?.resetReleasePolicy || null,
+      freePoolStatus: fullStatus.poolState
+        ? {
+            gemini: fullStatus.poolState.gemini?.freePool || null,
+            thirdParty: fullStatus.poolState.thirdParty?.freePool || null,
+          }
+        : null,
       decision: fullStatus.decision,
       poolState: fullStatus.poolState,
       memberState: fullStatus.memberState,

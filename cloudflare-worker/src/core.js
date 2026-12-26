@@ -1,14 +1,18 @@
 import {
   BUCKETS,
   BUCKET_LABELS,
+  DEFAULT_RESET_RELEASE_POLICY,
   arbitrateUnattributedQuota,
   clampPct,
   classifyModelBucket,
+  computeBucketResetWindow,
   createEmptyBucketStats,
   createInitialFamilyState,
   evaluateMemberDecision,
   getMemberEffectiveUsedPct,
+  latchFreePoolWindow,
   normalizeBucket,
+  normalizeResetReleasePolicy,
   pushCapped,
   reconcileBucketSnapshot,
   roundPct,
@@ -67,6 +71,28 @@ function sanitizeLimit(val) {
   return Math.max(0, Math.min(100, Math.round(n * 100) / 100));
 }
 
+function sanitizeResetReleasePolicyPatch(currentPolicy, patch) {
+  const base = normalizeResetReleasePolicy(currentPolicy);
+  if (!patch || typeof patch !== 'object') return base;
+  const clampHours = (val, fallback) => {
+    if (val === undefined || val === null || val === '') return fallback;
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(0, Math.min(48, Math.round(n * 100) / 100));
+  };
+  return {
+    noticeHoursBeforeReset: clampHours(patch.noticeHoursBeforeReset, base.noticeHoursBeforeReset),
+    freePoolEnabled: patch.freePoolEnabled === undefined ? base.freePoolEnabled : Boolean(patch.freePoolEnabled),
+    freePoolHoursBeforeReset: clampHours(patch.freePoolHoursBeforeReset, base.freePoolHoursBeforeReset),
+    freePoolIncludeReserveFloor: patch.freePoolIncludeReserveFloor === undefined
+      ? base.freePoolIncludeReserveFloor
+      : Boolean(patch.freePoolIncludeReserveFloor),
+    freePoolAllowZeroCapMembers: patch.freePoolAllowZeroCapMembers === undefined
+      ? base.freePoolAllowZeroCapMembers
+      : Boolean(patch.freePoolAllowZeroCapMembers),
+  };
+}
+
 function extractBearerToken(request) {
   const auth = request.headers.get('authorization') || '';
   if (auth.toLowerCase().startsWith('bearer ')) {
@@ -98,6 +124,8 @@ function sanitizeMemberView(state, member) {
         usedPct: decision.buckets.gemini.usedPct,
         attributedUsedPct: roundPct(member.buckets?.gemini?.attributedUsedPct || 0),
         arbitratedUsedPct: roundPct(member.buckets?.gemini?.arbitratedUsedPct || 0),
+        freePoolUsedPct: roundPct(member.buckets?.gemini?.freePoolUsedPct || 0),
+        freePoolActive: Boolean(decision.buckets.gemini.freePoolActive),
         pendingCostUnits: Math.round(member.buckets?.gemini?.pendingCostUnits || 0),
         ownRemainingPct: typeof member.buckets?.gemini?.ownRemainingFraction === 'number'
           ? roundPct(member.buckets.gemini.ownRemainingFraction * 100)
@@ -112,6 +140,8 @@ function sanitizeMemberView(state, member) {
         usedPct: decision.buckets.thirdParty.usedPct,
         attributedUsedPct: roundPct(member.buckets?.thirdParty?.attributedUsedPct || 0),
         arbitratedUsedPct: roundPct(member.buckets?.thirdParty?.arbitratedUsedPct || 0),
+        freePoolUsedPct: roundPct(member.buckets?.thirdParty?.freePoolUsedPct || 0),
+        freePoolActive: Boolean(decision.buckets.thirdParty.freePoolActive),
         pendingCostUnits: Math.round(member.buckets?.thirdParty?.pendingCostUnits || 0),
         ownRemainingPct: typeof member.buckets?.thirdParty?.ownRemainingFraction === 'number'
           ? roundPct(member.buckets.thirdParty.ownRemainingFraction * 100)
@@ -127,10 +157,18 @@ function sanitizeMemberView(state, member) {
   };
 }
 
-function buildPoolView(state) {
+function buildPoolView(state, nowMs = Date.now()) {
   const out = {};
   for (const b of BUCKETS) {
     const p = state.pool[b];
+    const win = computeBucketResetWindow(p, state.policy, b, nowMs);
+    const latchedForCycle = Boolean(p.cycleResetTime && p.freePoolCycleResetTime === p.cycleResetTime);
+    const allocatedPct = win.inFreePoolWindow
+      ? (latchedForCycle && typeof p.freePoolSnapshotRemainingPct === 'number'
+          ? p.freePoolSnapshotRemainingPct
+          : win.freePoolRemainingPct)
+      : 0;
+    const freeUsedPct = latchedForCycle ? roundPct(p.freePoolUsedPct || 0) : 0;
     out[b] = {
       remainingPct: typeof p.remainingFraction === 'number' ? roundPct(p.remainingFraction * 100) : null,
       usedPct: typeof p.remainingFraction === 'number' ? clampPct((1 - p.remainingFraction) * 100) : null,
@@ -143,21 +181,42 @@ function buildPoolView(state) {
       calibratedSamples: p.calibratedSamples || 0,
       unattributedUsedPct: roundPct(p.unattributedUsedPct || 0),
       reserveFloorPct: Number(state.policy?.reserveFloorPct?.[b] ?? 0),
+      freePool: {
+        enabled: win.freePoolEnabled,
+        active: win.freePoolActive,
+        hoursBeforeReset: win.freePoolHoursBeforeReset,
+        msUntilReset: win.msUntilReset,
+        allocatedPct,
+        remainingPct: win.freePoolActive ? win.freePoolRemainingPct : 0,
+        usedPct: freeUsedPct,
+        includeReserveFloor: win.freePoolIncludeReserveFloor,
+        allowZeroCapMembers: win.freePoolAllowZeroCapMembers,
+        enteredAt: latchedForCycle ? (p.freePoolEnteredAt || null) : null,
+      },
+      resetNotice: {
+        hoursBeforeReset: win.noticeHoursBeforeReset,
+        active: win.noticeActive,
+        msUntilReset: win.msUntilReset,
+      },
     };
   }
   return out;
 }
 
 function buildScopedStateResponse(state, caller) {
-  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
   const isMaster = caller.role === 'master';
-  const poolState = buildPoolView(state);
+  const poolState = buildPoolView(state, nowMs);
   const selfView = sanitizeMemberView(state, caller);
 
   const base = {
     familyId: state.familyId,
     serverTime: nowIso,
-    policy: state.policy,
+    policy: {
+      ...state.policy,
+      resetReleasePolicy: normalizeResetReleasePolicy(state.policy),
+    },
     poolState,
     memberState: selfView,
     role: caller.role,
@@ -438,6 +497,9 @@ export class FamilyGroupController {
         state.policy.offlinePolicy.graceMinutes = Math.max(0, Math.min(1440, Number(body.offlinePolicy.graceMinutes) || 0));
       }
     }
+    if (body.resetReleasePolicy && typeof body.resetReleasePolicy === 'object') {
+      state.policy.resetReleasePolicy = sanitizeResetReleasePolicyPatch(state.policy, body.resetReleasePolicy);
+    }
 
     const masterMemberId = generateId('mem');
     const masterToken = randomHex(32);
@@ -587,6 +649,10 @@ export class FamilyGroupController {
     caller.lastHookAt = nowIso;
     if (body.hookVersion) caller.clientVersion = String(body.hookVersion).slice(0, 32);
 
+    for (const b of BUCKETS) {
+      latchFreePoolWindow(state, b, nowIso);
+    }
+
     const decision = evaluateMemberDecision(state, caller, {
       modelName: body.modelName,
       bucket: body.bucket,
@@ -605,7 +671,10 @@ export class FamilyGroupController {
       blockedBuckets: decision.blockedBuckets,
       decision,
       serverTime: nowIso,
-      policy: state.policy,
+      policy: {
+        ...state.policy,
+        resetReleasePolicy: normalizeResetReleasePolicy(state.policy),
+      },
       poolState: buildPoolView(state),
       memberState: sanitizeMemberView(state, caller),
     });
@@ -683,10 +752,15 @@ export class FamilyGroupController {
       }
     }
 
+    for (const b of BUCKETS) {
+      latchFreePoolWindow(state, b, nowIso);
+    }
+
     const decision = evaluateMemberDecision(state, caller, {
       modelName: body.modelName,
       bucket: body.bucket,
       nowIso,
+      offlinePendingByBucket: body.offlinePending || null,
     });
 
     await this.saveState(state);
@@ -699,7 +773,10 @@ export class FamilyGroupController {
       allowed: decision.allowed,
       decision,
       serverTime: nowIso,
-      policy: state.policy,
+      policy: {
+        ...state.policy,
+        resetReleasePolicy: normalizeResetReleasePolicy(state.policy),
+      },
       poolState: buildPoolView(state),
       memberState: sanitizeMemberView(state, caller),
       ...(caller.role === 'master' ? { members: Object.values(state.members).map((m) => sanitizeMemberView(state, m)), anomalies: state.anomalies } : {}),
@@ -713,6 +790,9 @@ export class FamilyGroupController {
     if (body.clientVersion) caller.clientVersion = String(body.clientVersion).slice(0, 32);
     if (body.status === 'active' || body.status === 'disconnected') {
       caller.status = body.status;
+    }
+    for (const b of BUCKETS) {
+      latchFreePoolWindow(state, b, nowIso);
     }
     await this.saveState(state);
     return jsonResponse({ ok: true, serverTime: nowIso, memberId: caller.memberId });
@@ -895,21 +975,32 @@ export class FamilyGroupController {
     if (body.allowMasterSelfBlock !== undefined) {
       state.policy.allowMasterSelfBlock = Boolean(body.allowMasterSelfBlock);
     }
+    if (body.resetReleasePolicy && typeof body.resetReleasePolicy === 'object') {
+      state.policy.resetReleasePolicy = sanitizeResetReleasePolicyPatch(state.policy, body.resetReleasePolicy);
+    }
 
+    const rel = normalizeResetReleasePolicy(state.policy);
     pushCapped(
       state.events,
       {
         id: generateId('evt'),
         type: 'policy_updated',
         memberId: caller.memberId,
-        message: `母号更新全局策略（模式=${state.policy.mode}，预留底线 G:${state.policy.reserveFloorPct.gemini}%/3P:${state.policy.reserveFloorPct.thirdParty}%，离线策略=${state.policy.offlinePolicy.mode}/${state.policy.offlinePolicy.graceMinutes}分钟）。`,
+        message: `母号更新全局策略（模式=${state.policy.mode}，预留底线 G:${state.policy.reserveFloorPct.gemini}%/3P:${state.policy.reserveFloorPct.thirdParty}%，离线策略=${state.policy.offlinePolicy.mode}/${state.policy.offlinePolicy.graceMinutes}分钟，重置提醒=${rel.noticeHoursBeforeReset}h，自由池=${rel.freePoolEnabled ? `开启/${rel.freePoolHoursBeforeReset}h` : '关闭'}）。`,
         timestamp: nowIso,
       },
       100
     );
 
     await this.saveState(state);
-    return jsonResponse({ ok: true, policy: state.policy, state: buildScopedStateResponse(state, caller) });
+    return jsonResponse({
+      ok: true,
+      policy: {
+        ...state.policy,
+        resetReleasePolicy: rel,
+      },
+      state: buildScopedStateResponse(state, caller),
+    });
   }
 
   async handleArbitrate(request, state, caller) {
@@ -1055,4 +1146,4 @@ export class FamilyGroupController {
   }
 }
 
-export { BUCKETS, getMemberEffectiveUsedPct, normalizeSnapshotInput };
+export { BUCKETS, DEFAULT_RESET_RELEASE_POLICY, getMemberEffectiveUsedPct, normalizeSnapshotInput };
