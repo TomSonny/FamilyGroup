@@ -29,7 +29,7 @@
 
 ## 健康检查
 
-浏览器或终端访问 `https://<你的worker域名>/healthz`，返回 `{"ok":true,"service":"family-quota-guard-sync","version":"1.0.0"}` 即部署成功。
+浏览器或终端访问 `https://<你的worker域名>/healthz`，返回 `{"ok":true,"service":"family-quota-guard-sync","version":"1.3.2"}` 即部署成功。
 
 ## 关键接口
 
@@ -40,4 +40,6 @@
 - `POST /api/families/:familyId/authorize`（模型调用前实时鉴权）
 - `POST /api/families/:familyId/report`（上报 turn Token 记录与 `agy usage --json` 快照）
 - `POST /api/families/:familyId/heartbeat`（心跳）
-- 母号专用：`POST/DELETE /invites`、`PATCH/DELETE /members/:memberId`、`PATCH /policy`、`POST /arbitrate`（未归因额度仲裁平摊）、`GET /audit`
+- `POST /api/families/:familyId/contribute`（成员/母号贡献剩余额度至自由池或定向赠予其他成员）
+- 可选环境变量：`MIN_REQUIRED_VERSION`、`FORCE_UPDATE`（强制成员端最低版本号）
+- 母号专用：`POST/DELETE /invites`、`PATCH/DELETE /members/:memberId`、`PATCH /policy`、`POST /arbitrate`（未归因额度仲裁平摊）、`POST /updates/push`（推送热更新与强制更新策略）、`GET /audit`

@@ -2,17 +2,25 @@ import {
   BUCKETS,
   BUCKET_LABELS,
   DEFAULT_RESET_RELEASE_POLICY,
+  DEFAULT_UPDATE_POLICY,
   arbitrateUnattributedQuota,
   clampPct,
   classifyModelBucket,
+  compareSemver,
   computeBucketResetWindow,
+  contributeQuota,
   createEmptyBucketStats,
   createInitialFamilyState,
   evaluateMemberDecision,
+  getContributedFreePoolStatus,
+  getMemberEffectiveLimitPct,
   getMemberEffectiveUsedPct,
+  isVersionOutdated,
   latchFreePoolWindow,
   normalizeBucket,
   normalizeResetReleasePolicy,
+  normalizeSemver,
+  normalizeUpdatePolicy,
   pushCapped,
   reconcileBucketSnapshot,
   roundPct,
@@ -93,6 +101,44 @@ function sanitizeResetReleasePolicyPatch(currentPolicy, patch) {
   };
 }
 
+function sanitizeUpdatePolicyPatch(currentPolicy, patch, callerName, nowIso) {
+  const base = normalizeUpdatePolicy(currentPolicy);
+  if (!patch || typeof patch !== 'object') return { ok: true, value: base };
+  let minRequiredVersion = base.minRequiredVersion;
+  if (patch.minRequiredVersion !== undefined) {
+    if (patch.minRequiredVersion === null || String(patch.minRequiredVersion).trim() === '') {
+      minRequiredVersion = null;
+    } else {
+      const normalized = normalizeSemver(patch.minRequiredVersion);
+      if (!normalized) {
+        return { ok: false, error: 'minRequiredVersion 必须为有效的三段版本号（如 1.3.2）。', code: 'INVALID_VERSION' };
+      }
+      minRequiredVersion = normalized;
+    }
+  }
+  const forceUpdate = patch.forceUpdate === undefined ? base.forceUpdate : Boolean(patch.forceUpdate);
+  if (forceUpdate && !minRequiredVersion) {
+    return { ok: false, error: '开启强制更新时必须指定最低版本号（如 1.3.2）。', code: 'MISSING_MIN_VERSION' };
+  }
+  const updateMessage = patch.updateMessage === undefined
+    ? base.updateMessage
+    : String(patch.updateMessage || '').trim().slice(0, 200);
+  const changedPush =
+    minRequiredVersion !== base.minRequiredVersion ||
+    forceUpdate !== base.forceUpdate ||
+    updateMessage !== base.updateMessage;
+  return {
+    ok: true,
+    value: {
+      minRequiredVersion,
+      forceUpdate: Boolean(forceUpdate && minRequiredVersion),
+      updateMessage,
+      pushedAt: changedPush ? nowIso : base.pushedAt,
+      pushedBy: changedPush ? (callerName || '母号管理员') : base.pushedBy,
+    },
+  };
+}
+
 function extractBearerToken(request) {
   const auth = request.headers.get('authorization') || '';
   if (auth.toLowerCase().startsWith('bearer ')) {
@@ -101,14 +147,32 @@ function extractBearerToken(request) {
   return (request.headers.get('x-fqg-token') || '').trim();
 }
 
-function sanitizeMemberView(state, member) {
+function sanitizeMemberView(state, member, { forSelfCaller = false, callerVersion = null, env = {} } = {}) {
   const nowIso = new Date().toISOString();
-  const decision = evaluateMemberDecision(state, member, { nowIso });
+  const effectiveVer = callerVersion || member.clientVersion || '0.0.0';
+  const updatePolicy = normalizeUpdatePolicy(state.policy, env);
+  const decision = evaluateMemberDecision(state, member, { nowIso, clientVersion: callerVersion, env });
+  const updateRequired = member.role !== 'master' && isVersionOutdated(effectiveVer, updatePolicy);
+  const applyLegacyShim = Boolean(
+    forSelfCaller &&
+    member.role !== 'master' &&
+    updateRequired &&
+    compareSemver(effectiveVer, '1.3.2') < 0
+  );
+  const displayName = applyLegacyShim
+    ? `${member.displayName}（请先在面板一键热更新至 v${updatePolicy.minRequiredVersion}）`
+    : member.displayName;
+  const effGeminiLimit = getMemberEffectiveLimitPct(member, 'gemini');
+  const effThirdPartyLimit = getMemberEffectiveLimitPct(member, 'thirdParty');
+
   return {
     memberId: member.memberId,
-    displayName: member.displayName,
+    displayName,
     role: member.role,
-    paused: Boolean(member.paused),
+    paused: applyLegacyShim ? true : Boolean(member.paused),
+    ...(applyLegacyShim ? { legacyForceUpdateShim: true } : {}),
+    updateRequired,
+    minRequiredVersion: updatePolicy.minRequiredVersion,
     note: member.note || '',
     joinedAt: member.joinedAt,
     lastSeenAt: member.lastSeenAt,
@@ -119,13 +183,23 @@ function sanitizeMemberView(state, member) {
       gemini: member.limits?.gemini ?? null,
       thirdParty: member.limits?.thirdParty ?? null,
     },
+    effectiveLimits: {
+      gemini: effGeminiLimit,
+      thirdParty: effThirdPartyLimit,
+    },
     usage: {
       gemini: {
         usedPct: decision.buckets.gemini.usedPct,
+        personalUsedPct: decision.buckets.gemini.personalUsedPct,
+        remainingPersonalPct: decision.buckets.gemini.remainingPersonalPct,
         attributedUsedPct: roundPct(member.buckets?.gemini?.attributedUsedPct || 0),
         arbitratedUsedPct: roundPct(member.buckets?.gemini?.arbitratedUsedPct || 0),
         freePoolUsedPct: roundPct(member.buckets?.gemini?.freePoolUsedPct || 0),
+        contributedToFreePoolPct: roundPct(member.buckets?.gemini?.contributedToFreePoolPct || 0),
+        giftedOutPct: roundPct(member.buckets?.gemini?.giftedOutPct || 0),
+        giftedInPct: roundPct(member.buckets?.gemini?.giftedInPct || 0),
         freePoolActive: Boolean(decision.buckets.gemini.freePoolActive),
+        freePoolSource: decision.buckets.gemini.freePoolSource || 'none',
         pendingCostUnits: Math.round(member.buckets?.gemini?.pendingCostUnits || 0),
         ownRemainingPct: typeof member.buckets?.gemini?.ownRemainingFraction === 'number'
           ? roundPct(member.buckets.gemini.ownRemainingFraction * 100)
@@ -138,10 +212,16 @@ function sanitizeMemberView(state, member) {
       },
       thirdParty: {
         usedPct: decision.buckets.thirdParty.usedPct,
+        personalUsedPct: decision.buckets.thirdParty.personalUsedPct,
+        remainingPersonalPct: decision.buckets.thirdParty.remainingPersonalPct,
         attributedUsedPct: roundPct(member.buckets?.thirdParty?.attributedUsedPct || 0),
         arbitratedUsedPct: roundPct(member.buckets?.thirdParty?.arbitratedUsedPct || 0),
         freePoolUsedPct: roundPct(member.buckets?.thirdParty?.freePoolUsedPct || 0),
+        contributedToFreePoolPct: roundPct(member.buckets?.thirdParty?.contributedToFreePoolPct || 0),
+        giftedOutPct: roundPct(member.buckets?.thirdParty?.giftedOutPct || 0),
+        giftedInPct: roundPct(member.buckets?.thirdParty?.giftedInPct || 0),
         freePoolActive: Boolean(decision.buckets.thirdParty.freePoolActive),
+        freePoolSource: decision.buckets.thirdParty.freePoolSource || 'none',
         pendingCostUnits: Math.round(member.buckets?.thirdParty?.pendingCostUnits || 0),
         ownRemainingPct: typeof member.buckets?.thirdParty?.ownRemainingFraction === 'number'
           ? roundPct(member.buckets.thirdParty.ownRemainingFraction * 100)
@@ -162,6 +242,7 @@ function buildPoolView(state, nowMs = Date.now()) {
   for (const b of BUCKETS) {
     const p = state.pool[b];
     const win = computeBucketResetWindow(p, state.policy, b, nowMs);
+    const contrib = getContributedFreePoolStatus(state, b);
     const latchedForCycle = Boolean(p.cycleResetTime && p.freePoolCycleResetTime === p.cycleResetTime);
     const allocatedPct = win.inFreePoolWindow
       ? (latchedForCycle && typeof p.freePoolSnapshotRemainingPct === 'number'
@@ -169,6 +250,14 @@ function buildPoolView(state, nowMs = Date.now()) {
           : win.freePoolRemainingPct)
       : 0;
     const freeUsedPct = latchedForCycle ? roundPct(p.freePoolUsedPct || 0) : 0;
+    const combinedActive = win.freePoolActive || contrib.active;
+    const source = win.freePoolActive
+      ? (contrib.active ? 'both' : 'reset_window')
+      : (contrib.active ? 'contributed' : 'none');
+    const combinedRemainingPct = win.freePoolActive
+      ? win.freePoolRemainingPct
+      : (contrib.active ? contrib.remainingPct : 0);
+
     out[b] = {
       remainingPct: typeof p.remainingFraction === 'number' ? roundPct(p.remainingFraction * 100) : null,
       usedPct: typeof p.remainingFraction === 'number' ? clampPct((1 - p.remainingFraction) * 100) : null,
@@ -188,12 +277,19 @@ function buildPoolView(state, nowMs = Date.now()) {
       reserveFloorPct: Number(state.policy?.reserveFloorPct?.[b] ?? 0),
       freePool: {
         enabled: win.freePoolEnabled,
-        active: win.freePoolActive,
+        active: combinedActive,
+        resetWindowActive: win.freePoolActive,
+        contributedActive: contrib.active,
+        source,
         hoursBeforeReset: win.freePoolHoursBeforeReset,
         msUntilReset: win.msUntilReset,
         allocatedPct,
-        remainingPct: win.freePoolActive ? win.freePoolRemainingPct : 0,
+        remainingPct: combinedRemainingPct,
         usedPct: freeUsedPct,
+        contributedTotalPct: contrib.totalPct,
+        contributedUsedPct: contrib.usedPct,
+        contributedRemainingPct: contrib.remainingPct,
+        contributedRawRemainingPct: contrib.rawRemainingPct,
         includeReserveFloor: win.freePoolIncludeReserveFloor,
         allowZeroCapMembers: win.freePoolAllowZeroCapMembers,
         enteredAt: latchedForCycle ? (p.freePoolEnteredAt || null) : null,
@@ -208,12 +304,38 @@ function buildPoolView(state, nowMs = Date.now()) {
   return out;
 }
 
-function buildScopedStateResponse(state, caller) {
+function buildPeersView(state, caller, env = {}) {
+  const nowIso = new Date().toISOString();
+  return Object.values(state.members || {}).map((m) => {
+    const decision = evaluateMemberDecision(state, m, { nowIso, env });
+    return {
+      memberId: m.memberId,
+      displayName: m.displayName,
+      role: m.role,
+      paused: Boolean(m.paused),
+      limits: {
+        gemini: m.limits?.gemini ?? null,
+        thirdParty: m.limits?.thirdParty ?? null,
+      },
+      effectiveLimits: {
+        gemini: getMemberEffectiveLimitPct(m, 'gemini'),
+        thirdParty: getMemberEffectiveLimitPct(m, 'thirdParty'),
+      },
+      remainingPersonalPct: {
+        gemini: decision.buckets.gemini.remainingPersonalPct,
+        thirdParty: decision.buckets.thirdParty.remainingPersonalPct,
+      },
+      isSelf: m.memberId === caller.memberId,
+    };
+  });
+}
+
+function buildScopedStateResponse(state, caller, { callerVersion = null, env = {} } = {}) {
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const isMaster = caller.role === 'master';
   const poolState = buildPoolView(state, nowMs);
-  const selfView = sanitizeMemberView(state, caller);
+  const selfView = sanitizeMemberView(state, caller, { forSelfCaller: true, callerVersion, env });
 
   const base = {
     familyId: state.familyId,
@@ -221,9 +343,12 @@ function buildScopedStateResponse(state, caller) {
     policy: {
       ...state.policy,
       resetReleasePolicy: normalizeResetReleasePolicy(state.policy),
+      updatePolicy: normalizeUpdatePolicy(state.policy, env),
     },
     poolState,
     memberState: selfView,
+    peers: buildPeersView(state, caller, env),
+    contributions: (state.contributions || []).slice(0, 20),
     role: caller.role,
   };
 
@@ -231,7 +356,9 @@ function buildScopedStateResponse(state, caller) {
     return base;
   }
 
-  const members = Object.values(state.members).map((m) => sanitizeMemberView(state, m));
+  const members = Object.values(state.members).map((m) =>
+    sanitizeMemberView(state, m, { forSelfCaller: false, env })
+  );
   const invites = Object.values(state.invites || {}).map((inv) => ({
     code: inv.code,
     label: inv.label,
@@ -286,6 +413,9 @@ function normalizeSnapshotInput(snapshot) {
 }
 
 function pruneStateForStorage(state) {
+  if (Array.isArray(state.contributions) && state.contributions.length > 50) {
+    state.contributions.length = 50;
+  }
   if (Array.isArray(state.anomalies) && state.anomalies.length > 50) {
     state.anomalies.length = 50;
   }
@@ -372,7 +502,7 @@ export class FamilyGroupController {
     const pathname = url.pathname.replace(/\/+$/, '') || '/';
 
     if (method === 'GET' && pathname === '/healthz') {
-      return jsonResponse({ ok: true, service: 'family-quota-guard-sync', version: '1.0.0' });
+      return jsonResponse({ ok: true, service: 'family-quota-guard-sync', version: '1.3.2' });
     }
 
     // POST /api/families/init
@@ -403,21 +533,35 @@ export class FamilyGroupController {
     const auth = await this.authenticate(request, state);
     if (auth.error) return auth.error;
     const caller = auth.member;
+    const headerVer = (request.headers.get('x-fqg-client-version') || '').trim().slice(0, 32);
 
     if (method === 'GET' && subPath === 'state') {
-      return jsonResponse({ ok: true, ...buildScopedStateResponse(state, caller) });
+      if (headerVer && headerVer !== caller.clientVersion) {
+        caller.clientVersion = headerVer;
+        await this.saveState(state);
+      }
+      return jsonResponse({
+        ok: true,
+        ...buildScopedStateResponse(state, caller, {
+          callerVersion: headerVer || caller.clientVersion,
+          env: this.env,
+        }),
+      });
     }
     if (method === 'POST' && subPath === 'authorize') {
-      return this.handleAuthorize(request, state, caller);
+      return this.handleAuthorize(request, state, caller, headerVer);
     }
     if (method === 'POST' && subPath === 'report') {
-      return this.handleReport(request, state, caller);
+      return this.handleReport(request, state, caller, headerVer);
     }
     if (method === 'POST' && subPath === 'heartbeat') {
-      return this.handleHeartbeat(request, state, caller);
+      return this.handleHeartbeat(request, state, caller, headerVer);
+    }
+    if (method === 'POST' && subPath === 'contribute') {
+      return this.handleContribute(request, state, caller, headerVer);
     }
     if (method === 'GET' && subPath === 'updates/latest') {
-      return this.handleUpdateLatest();
+      return this.handleUpdateLatest(state);
     }
     if (method === 'GET' && subPath === 'updates/archive') {
       return this.handleUpdateArchive(request);
@@ -426,6 +570,10 @@ export class FamilyGroupController {
     // Master-only endpoints
     if (caller.role !== 'master') {
       return errorResponse('仅母号可执行此管理操作。', 403, 'MASTER_ONLY');
+    }
+
+    if (method === 'POST' && subPath === 'updates/push') {
+      return this.handlePushUpdate(request, state, caller);
     }
 
     if (method === 'POST' && subPath === 'invites') {
@@ -558,7 +706,10 @@ export class FamilyGroupController {
         familyId,
         masterMemberId,
         masterToken,
-        state: buildScopedStateResponse(state, state.members[masterMemberId]),
+        state: buildScopedStateResponse(state, state.members[masterMemberId], {
+          callerVersion: state.members[masterMemberId].clientVersion,
+          env: this.env,
+        }),
       },
       201
     );
@@ -641,18 +792,24 @@ export class FamilyGroupController {
         familyId,
         memberId,
         memberToken,
-        state: buildScopedStateResponse(state, state.members[memberId]),
+        state: buildScopedStateResponse(state, state.members[memberId], {
+          callerVersion: state.members[memberId].clientVersion,
+          env: this.env,
+        }),
       },
       201
     );
   }
 
-  async handleAuthorize(request, state, caller) {
+  async handleAuthorize(request, state, caller, headerVer = '') {
     const body = await this.readJson(request);
     const nowIso = new Date().toISOString();
     caller.lastSeenAt = nowIso;
     caller.lastHookAt = nowIso;
-    if (body.hookVersion) caller.clientVersion = String(body.hookVersion).slice(0, 32);
+    const callerVer = body.hookVersion
+      ? String(body.hookVersion).slice(0, 32)
+      : (headerVer || caller.clientVersion);
+    if (callerVer) caller.clientVersion = callerVer;
 
     for (const b of BUCKETS) {
       latchFreePoolWindow(state, b, nowIso);
@@ -663,6 +820,8 @@ export class FamilyGroupController {
       bucket: body.bucket,
       nowIso,
       offlinePendingByBucket: body.offlinePending || null,
+      clientVersion: callerVer,
+      env: this.env,
     });
 
     await this.saveState(state);
@@ -679,18 +838,28 @@ export class FamilyGroupController {
       policy: {
         ...state.policy,
         resetReleasePolicy: normalizeResetReleasePolicy(state.policy),
+        updatePolicy: normalizeUpdatePolicy(state.policy, this.env),
       },
       poolState: buildPoolView(state),
-      memberState: sanitizeMemberView(state, caller),
+      memberState: sanitizeMemberView(state, caller, {
+        forSelfCaller: true,
+        callerVersion: callerVer,
+        env: this.env,
+      }),
+      peers: buildPeersView(state, caller, this.env),
+      contributions: (state.contributions || []).slice(0, 20),
     });
   }
 
-  async handleReport(request, state, caller) {
+  async handleReport(request, state, caller, headerVer = '') {
     const body = await this.readJson(request);
     const nowIso = new Date().toISOString();
     caller.lastSeenAt = nowIso;
     if (body.fromHook) caller.lastHookAt = nowIso;
-    if (body.clientVersion) caller.clientVersion = String(body.clientVersion).slice(0, 32);
+    const callerVer = body.clientVersion
+      ? String(body.clientVersion).slice(0, 32)
+      : (headerVer || caller.clientVersion);
+    if (callerVer) caller.clientVersion = callerVer;
 
     const acceptedTurnIds = [];
     const duplicateTurnIds = [];
@@ -766,6 +935,8 @@ export class FamilyGroupController {
       bucket: body.bucket,
       nowIso,
       offlinePendingByBucket: body.offlinePending || null,
+      clientVersion: callerVer,
+      env: this.env,
     });
 
     await this.saveState(state);
@@ -781,18 +952,35 @@ export class FamilyGroupController {
       policy: {
         ...state.policy,
         resetReleasePolicy: normalizeResetReleasePolicy(state.policy),
+        updatePolicy: normalizeUpdatePolicy(state.policy, this.env),
       },
       poolState: buildPoolView(state),
-      memberState: sanitizeMemberView(state, caller),
-      ...(caller.role === 'master' ? { members: Object.values(state.members).map((m) => sanitizeMemberView(state, m)), anomalies: state.anomalies } : {}),
+      memberState: sanitizeMemberView(state, caller, {
+        forSelfCaller: true,
+        callerVersion: callerVer,
+        env: this.env,
+      }),
+      peers: buildPeersView(state, caller, this.env),
+      contributions: (state.contributions || []).slice(0, 20),
+      ...(caller.role === 'master'
+        ? {
+            members: Object.values(state.members).map((m) =>
+              sanitizeMemberView(state, m, { forSelfCaller: false, env: this.env })
+            ),
+            anomalies: state.anomalies,
+          }
+        : {}),
     });
   }
 
-  async handleHeartbeat(request, state, caller) {
+  async handleHeartbeat(request, state, caller, headerVer = '') {
     const body = await this.readJson(request);
     const nowIso = new Date().toISOString();
     caller.lastSeenAt = nowIso;
-    if (body.clientVersion) caller.clientVersion = String(body.clientVersion).slice(0, 32);
+    const callerVer = body.clientVersion
+      ? String(body.clientVersion).slice(0, 32)
+      : (headerVer || caller.clientVersion);
+    if (callerVer) caller.clientVersion = callerVer;
     if (body.status === 'active' || body.status === 'disconnected') {
       caller.status = body.status;
     }
@@ -801,6 +989,29 @@ export class FamilyGroupController {
     }
     await this.saveState(state);
     return jsonResponse({ ok: true, serverTime: nowIso, memberId: caller.memberId });
+  }
+
+  async handleContribute(request, state, caller, headerVer = '') {
+    const body = await this.readJson(request);
+    const callerVer = headerVer || caller.clientVersion;
+    if (headerVer) caller.clientVersion = headerVer;
+    const res = contributeQuota(state, caller, {
+      bucket: body.bucket,
+      targetType: body.targetType,
+      targetMemberId: body.targetMemberId,
+      amountPct: body.amountPct,
+      note: body.note,
+      nowIso: new Date().toISOString(),
+    });
+    if (!res.ok) {
+      return errorResponse(res.error, res.status || 400, res.code || 'CONTRIBUTE_FAILED');
+    }
+    await this.saveState(state);
+    return jsonResponse({
+      ok: true,
+      contribution: res.contribution,
+      state: buildScopedStateResponse(state, caller, { callerVersion: callerVer, env: this.env }),
+    });
   }
 
   async handleCreateInvite(request, state, caller) {
@@ -902,6 +1113,9 @@ export class FamilyGroupController {
           ...createEmptyBucketStats(),
           ownRemainingFraction: prev.ownRemainingFraction,
           ownResetTime: prev.ownResetTime,
+          contributedToFreePoolPct: prev.contributedToFreePoolPct || 0,
+          giftedOutPct: prev.giftedOutPct || 0,
+          giftedInPct: prev.giftedInPct || 0,
         };
       }
       changes.push(`已重置用量(${targetBuckets.join(',')})`);
@@ -983,15 +1197,23 @@ export class FamilyGroupController {
     if (body.resetReleasePolicy && typeof body.resetReleasePolicy === 'object') {
       state.policy.resetReleasePolicy = sanitizeResetReleasePolicyPatch(state.policy, body.resetReleasePolicy);
     }
+    if (body.updatePolicy && typeof body.updatePolicy === 'object') {
+      const upRes = sanitizeUpdatePolicyPatch(state.policy, body.updatePolicy, caller.displayName, nowIso);
+      if (!upRes.ok) {
+        return errorResponse(upRes.error, 400, upRes.code || 'INVALID_UPDATE_POLICY');
+      }
+      state.policy.updatePolicy = upRes.value;
+    }
 
     const rel = normalizeResetReleasePolicy(state.policy);
+    const up = normalizeUpdatePolicy(state.policy, this.env);
     pushCapped(
       state.events,
       {
         id: generateId('evt'),
         type: 'policy_updated',
         memberId: caller.memberId,
-        message: `母号更新全局策略（模式=${state.policy.mode}，预留底线 G:${state.policy.reserveFloorPct.gemini}%/3P:${state.policy.reserveFloorPct.thirdParty}%，离线策略=${state.policy.offlinePolicy.mode}/${state.policy.offlinePolicy.graceMinutes}分钟，重置提醒=${rel.noticeHoursBeforeReset}h，自由池=${rel.freePoolEnabled ? `开启/${rel.freePoolHoursBeforeReset}h` : '关闭'}）。`,
+        message: `母号更新全局策略（模式=${state.policy.mode}，预留底线 G:${state.policy.reserveFloorPct.gemini}%/3P:${state.policy.reserveFloorPct.thirdParty}%，离线策略=${state.policy.offlinePolicy.mode}/${state.policy.offlinePolicy.graceMinutes}分钟，重置提醒=${rel.noticeHoursBeforeReset}h，自由池=${rel.freePoolEnabled ? `开启/${rel.freePoolHoursBeforeReset}h` : '关闭'}，强制更新=${up.forceUpdate ? `v${up.minRequiredVersion}` : '关闭'}）。`,
         timestamp: nowIso,
       },
       100
@@ -1003,8 +1225,9 @@ export class FamilyGroupController {
       policy: {
         ...state.policy,
         resetReleasePolicy: rel,
+        updatePolicy: up,
       },
-      state: buildScopedStateResponse(state, caller),
+      state: buildScopedStateResponse(state, caller, { callerVersion: caller.clientVersion, env: this.env }),
     });
   }
 
@@ -1025,7 +1248,7 @@ export class FamilyGroupController {
     return jsonResponse({
       ok: true,
       arbitration: res.arbitration,
-      state: buildScopedStateResponse(state, caller),
+      state: buildScopedStateResponse(state, caller, { callerVersion: caller.clientVersion, env: this.env }),
     });
   }
 
@@ -1042,10 +1265,10 @@ export class FamilyGroupController {
     return { repo, branch, ghToken, headers };
   }
 
-  async handleUpdateLatest() {
+  async _fetchLatestRemoteInfo(state = null) {
     const { repo, branch, ghToken, headers } = this._githubUpdateConfig();
+    const minExpected = state ? normalizeUpdatePolicy(state.policy, this.env).minRequiredVersion : null;
     let manifest = null;
-    let lastStatus = 0;
 
     if (!ghToken) {
       try {
@@ -1053,9 +1276,12 @@ export class FamilyGroupController {
           `https://raw.githubusercontent.com/${repo}/${encodeURIComponent(branch)}/plugin.json?t=${Date.now()}`,
           { headers: { 'user-agent': 'family-quota-guard-worker', 'cache-control': 'no-cache' } }
         );
-        lastStatus = rawRes.status;
         if (rawRes.ok) {
-          manifest = await rawRes.json();
+          const parsed = await rawRes.json();
+          const rawVer = String(parsed?.version || '').trim();
+          if (!minExpected || !rawVer || compareSemver(rawVer, minExpected) >= 0) {
+            manifest = parsed;
+          }
         }
       } catch {
         // fall through to API
@@ -1069,23 +1295,33 @@ export class FamilyGroupController {
           headers: { ...headers, accept: 'application/vnd.github.raw+json' },
         }
       );
-      lastStatus = apiRes.status;
       if (!apiRes.ok) {
         if (apiRes.status === 404) {
-          return errorResponse(
-            `无法访问仓库 ${repo}（可能为私有仓库）。请将仓库设为 Public，或在 cloudflare-worker 目录执行 npx wrangler secret put GITHUB_TOKEN 配置只读 PAT。`,
-            404,
-            'GITHUB_REPO_PRIVATE_OR_MISSING'
-          );
+          return {
+            ok: false,
+            status: 404,
+            code: 'GITHUB_REPO_PRIVATE_OR_MISSING',
+            error: `无法访问仓库 ${repo}（可能为私有仓库）。请将仓库设为 Public，或在 cloudflare-worker 目录执行 npx wrangler secret put GITHUB_TOKEN 配置只读 PAT。`,
+          };
         }
-        return errorResponse(`GitHub 接口返回 HTTP ${apiRes.status}`, apiRes.status === 403 ? 502 : apiRes.status, 'GITHUB_UPSTREAM_ERROR');
+        return {
+          ok: false,
+          status: apiRes.status === 403 ? 502 : apiRes.status,
+          code: 'GITHUB_UPSTREAM_ERROR',
+          error: `GitHub 接口返回 HTTP ${apiRes.status}`,
+        };
       }
       manifest = await apiRes.json();
     }
 
     const remoteVersion = String(manifest?.version || '').trim();
     if (!remoteVersion) {
-      return errorResponse('远端 plugin.json 缺少 version 字段。', 502, 'INVALID_REMOTE_MANIFEST');
+      return {
+        ok: false,
+        status: 502,
+        code: 'INVALID_REMOTE_MANIFEST',
+        error: '远端 plugin.json 缺少 version 字段。',
+      };
     }
 
     let remoteSha = null;
@@ -1106,7 +1342,7 @@ export class FamilyGroupController {
       // optional metadata
     }
 
-    return jsonResponse({
+    return {
       ok: true,
       repoSlug: repo,
       repoUrl: `https://github.com/${repo}`,
@@ -1116,7 +1352,72 @@ export class FamilyGroupController {
       commitMessage,
       commitDate,
       viaWorkerProxy: true,
+    };
+  }
+
+  async handlePushUpdate(request, state, caller) {
+    const body = await this.readJson(request);
+    const nowIso = new Date().toISOString();
+    const forceUpdate = body.forceUpdate === undefined ? true : Boolean(body.forceUpdate);
+    let minRequiredVersion = body.minRequiredVersion;
+
+    if (body.useLatestRemote || (forceUpdate && (minRequiredVersion === undefined || minRequiredVersion === null || String(minRequiredVersion).trim() === ''))) {
+      const latest = await this._fetchLatestRemoteInfo(state);
+      if (latest.ok && latest.remoteVersion) {
+        minRequiredVersion = latest.remoteVersion;
+      } else if (!minRequiredVersion) {
+        minRequiredVersion = normalizeSemver(caller.clientVersion) || '1.3.2';
+      }
+    }
+
+    const upRes = sanitizeUpdatePolicyPatch(
+      state.policy,
+      {
+        minRequiredVersion,
+        forceUpdate,
+        updateMessage: body.updateMessage,
+      },
+      caller.displayName,
+      nowIso
+    );
+    if (!upRes.ok) {
+      return errorResponse(upRes.error, 400, upRes.code || 'INVALID_UPDATE_POLICY');
+    }
+
+    state.policy.updatePolicy = upRes.value;
+    const msg = upRes.value.forceUpdate
+      ? `母号「${caller.displayName}」推送了强制热更新 v${upRes.value.minRequiredVersion}${upRes.value.updateMessage ? `：${upRes.value.updateMessage}` : ''}（低版本成员需更新后方可继续使用）。`
+      : `母号「${caller.displayName}」更新了版本推送策略（强制更新：关闭${upRes.value.minRequiredVersion ? `，目标 v${upRes.value.minRequiredVersion}` : ''}）。`;
+
+    pushCapped(
+      state.events,
+      {
+        id: generateId('evt'),
+        type: 'update_pushed',
+        memberId: caller.memberId,
+        minRequiredVersion: upRes.value.minRequiredVersion,
+        forceUpdate: upRes.value.forceUpdate,
+        updateMessage: upRes.value.updateMessage,
+        message: msg,
+        timestamp: nowIso,
+      },
+      100
+    );
+
+    await this.saveState(state);
+    return jsonResponse({
+      ok: true,
+      updatePolicy: normalizeUpdatePolicy(state.policy, this.env),
+      state: buildScopedStateResponse(state, caller, { callerVersion: caller.clientVersion, env: this.env }),
     });
+  }
+
+  async handleUpdateLatest(state = null) {
+    const res = await this._fetchLatestRemoteInfo(state);
+    if (!res.ok) {
+      return errorResponse(res.error, res.status, res.code);
+    }
+    return jsonResponse(res);
   }
 
   async handleUpdateArchive(request) {
@@ -1151,4 +1452,4 @@ export class FamilyGroupController {
   }
 }
 
-export { BUCKETS, DEFAULT_RESET_RELEASE_POLICY, getMemberEffectiveUsedPct, normalizeSnapshotInput };
+export { BUCKETS, DEFAULT_RESET_RELEASE_POLICY, DEFAULT_UPDATE_POLICY, getMemberEffectiveUsedPct, normalizeSnapshotInput };

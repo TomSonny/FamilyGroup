@@ -8,6 +8,14 @@ export const DEFAULT_RESET_RELEASE_POLICY = {
   freePoolAllowZeroCapMembers: true,
 };
 
+export const DEFAULT_UPDATE_POLICY = {
+  minRequiredVersion: null,
+  forceUpdate: false,
+  updateMessage: '',
+  pushedAt: null,
+  pushedBy: null,
+};
+
 export const DEFAULT_POLICY = {
   mode: 'shared_pool', // 'shared_pool' | 'individual'
   reserveFloorPct: {
@@ -19,9 +27,76 @@ export const DEFAULT_POLICY = {
     graceMinutes: 10,
   },
   resetReleasePolicy: { ...DEFAULT_RESET_RELEASE_POLICY },
+  updatePolicy: { ...DEFAULT_UPDATE_POLICY },
   allowMasterSelfBlock: false,
   familyName: '我的家庭组',
 };
+
+export function compareSemver(a, b) {
+  const parse = (v) =>
+    String(v || '0.0.0')
+      .trim()
+      .replace(/^v/i, '')
+      .split('-')[0]
+      .split('.')
+      .map((n) => {
+        const parsed = parseInt(n, 10);
+        return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+      });
+  const pa = parse(a);
+  const pb = parse(b);
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i++) {
+    const da = pa[i] ?? 0;
+    const db = pb[i] ?? 0;
+    if (da > db) return 1;
+    if (da < db) return -1;
+  }
+  return 0;
+}
+
+export function normalizeSemver(v) {
+  if (v === null || v === undefined) return null;
+  const cleaned = String(v).trim().replace(/^v/i, '');
+  if (!cleaned) return null;
+  if (!/^\d+\.\d+\.\d+$/.test(cleaned)) return null;
+  return cleaned;
+}
+
+export function normalizeUpdatePolicy(policy, env = {}) {
+  const raw = policy?.updatePolicy && typeof policy.updatePolicy === 'object'
+    ? policy.updatePolicy
+    : {};
+  let minRequiredVersion = normalizeSemver(raw.minRequiredVersion);
+  let forceUpdate = Boolean(raw.forceUpdate && minRequiredVersion);
+  const updateMessage = String(raw.updateMessage || '').trim().slice(0, 200);
+  const pushedAt = raw.pushedAt || null;
+  const pushedBy = raw.pushedBy || null;
+
+  const envVer = normalizeSemver(env?.MIN_REQUIRED_VERSION);
+  if (envVer && (!minRequiredVersion || compareSemver(envVer, minRequiredVersion) > 0)) {
+    minRequiredVersion = envVer;
+  }
+  if ((env?.FORCE_UPDATE === 'true' || env?.FORCE_UPDATE === '1') && minRequiredVersion) {
+    forceUpdate = true;
+  }
+
+  return {
+    minRequiredVersion,
+    forceUpdate,
+    updateMessage,
+    pushedAt,
+    pushedBy,
+  };
+}
+
+export function isVersionOutdated(clientVersion, updatePolicy) {
+  return Boolean(
+    updatePolicy?.forceUpdate &&
+    updatePolicy?.minRequiredVersion &&
+    compareSemver(clientVersion || '0.0.0', updatePolicy.minRequiredVersion) < 0
+  );
+}
 
 export function normalizeResetReleasePolicy(policy) {
   const raw = policy?.resetReleasePolicy && typeof policy.resetReleasePolicy === 'object'
@@ -96,6 +171,9 @@ export function createEmptyBucketStats() {
     attributedUsedPct: 0,
     arbitratedUsedPct: 0,
     freePoolUsedPct: 0,
+    contributedToFreePoolPct: 0,
+    giftedOutPct: 0,
+    giftedInPct: 0,
     pendingCostUnits: 0,
     ownRemainingFraction: null,
     ownResetTime: null,
@@ -128,6 +206,8 @@ export function createEmptyPoolBucket() {
     freePoolCycleResetTime: null,
     freePoolUsedPct: 0,
     freePoolEnteredAt: null,
+    contributedFreePoolTotalPct: 0,
+    contributedFreePoolUsedPct: 0,
   };
 }
 
@@ -142,6 +222,7 @@ export function createInitialFamilyState({ familyId, familyName, nowIso }) {
       reserveFloorPct: { ...DEFAULT_POLICY.reserveFloorPct },
       offlinePolicy: { ...DEFAULT_POLICY.offlinePolicy },
       resetReleasePolicy: { ...DEFAULT_RESET_RELEASE_POLICY },
+      updatePolicy: { ...DEFAULT_UPDATE_POLICY },
       familyName: familyName || DEFAULT_POLICY.familyName,
     },
     pool: {
@@ -150,6 +231,7 @@ export function createInitialFamilyState({ familyId, familyName, nowIso }) {
     },
     members: {},
     invites: {},
+    contributions: [], // newest first, cap 50
     anomalies: [], // newest first, cap 50
     events: [], // newest first, cap 100
     history: [], // completed weekly cycles, newest first, cap 12
@@ -266,6 +348,56 @@ export function latchFreePoolWindow(state, bucket, nowIso, preDropRemainingFract
   return true;
 }
 
+export function getMemberEffectiveLimitPct(member, bucket) {
+  const base = member?.limits?.[bucket];
+  if (base === null || base === undefined || !Number.isFinite(Number(base))) {
+    return null;
+  }
+  const mb = member?.buckets?.[bucket] || {};
+  return clampPct(
+    Number(base) +
+    Number(mb.giftedInPct || 0) -
+    Number(mb.giftedOutPct || 0) -
+    Number(mb.contributedToFreePoolPct || 0)
+  );
+}
+
+export function getMemberPersonalUsedPct(state, member, bucket, { extraPendingUnits = 0 } = {}) {
+  if ((state.policy?.mode || 'shared_pool') === 'individual') {
+    return getMemberEffectiveUsedPct(state, member, bucket);
+  }
+  const mb = member.buckets?.[bucket] || createEmptyBucketStats();
+  const poolBucket = state.pool?.[bucket] || createEmptyPoolBucket();
+  const basePersonal = Math.max(0, roundPct((mb.attributedUsedPct || 0) - (mb.freePoolUsedPct || 0)));
+  const pendingEst = estimateCappedPendingPct(poolBucket, (mb.pendingCostUnits || 0) + extraPendingUnits, mb.attributedUsedPct || 0);
+  return clampPct(basePersonal + pendingEst);
+}
+
+export function getContributedFreePoolStatus(state, bucket) {
+  const p = state.pool?.[bucket] || {};
+  const totalPct = roundPct(p.contributedFreePoolTotalPct || 0);
+  const usedPct = roundPct(p.contributedFreePoolUsedPct || 0);
+  const rawRemainingPct = Math.max(0, roundPct(totalPct - usedPct));
+  const poolRemPct = typeof p.remainingFraction === 'number' && Number.isFinite(p.remainingFraction)
+    ? roundPct(p.remainingFraction * 100)
+    : null;
+  const reserveFloorPct = Number(state.policy?.reserveFloorPct?.[bucket] ?? 0);
+  const poolAboveFloor = poolRemPct === null
+    ? rawRemainingPct
+    : Math.max(0, roundPct(poolRemPct - reserveFloorPct));
+  const remainingPct = poolRemPct === null
+    ? rawRemainingPct
+    : roundPct(Math.min(rawRemainingPct, poolAboveFloor));
+  const active = (state.policy?.mode || 'shared_pool') === 'shared_pool' && remainingPct > 0;
+  return {
+    totalPct,
+    usedPct,
+    rawRemainingPct,
+    remainingPct,
+    active,
+  };
+}
+
 export function getMemberEffectiveUsedPct(state, member, bucket) {
   const b = member.buckets?.[bucket] || createEmptyBucketStats();
   if (state.policy.mode === 'individual') {
@@ -327,6 +459,10 @@ export function rolloverBucketCycle(state, bucket, { newRemainingFraction, newRe
       role: m.role,
       attributedUsedPct: roundPct(mb.attributedUsedPct || 0),
       arbitratedUsedPct: roundPct(mb.arbitratedUsedPct || 0),
+      freePoolUsedPct: roundPct(mb.freePoolUsedPct || 0),
+      contributedToFreePoolPct: roundPct(mb.contributedToFreePoolPct || 0),
+      giftedOutPct: roundPct(mb.giftedOutPct || 0),
+      giftedInPct: roundPct(mb.giftedInPct || 0),
       pendingCostUnits: Math.round(mb.pendingCostUnits || 0),
       tokens: { ...mb.tokens },
     };
@@ -341,6 +477,8 @@ export function rolloverBucketCycle(state, bucket, { newRemainingFraction, newRe
     newCycleResetTime: newResetTime || null,
     newRemainingFraction,
     unattributedUsedPct: roundPct(poolBucket.unattributedUsedPct || 0),
+    contributedFreePoolTotalPct: roundPct(poolBucket.contributedFreePoolTotalPct || 0),
+    contributedFreePoolUsedPct: roundPct(poolBucket.contributedFreePoolUsedPct || 0),
     members: archivedMembers,
     triggeredBy: reportedBy || null,
   };
@@ -363,6 +501,8 @@ export function rolloverBucketCycle(state, bucket, { newRemainingFraction, newRe
   poolBucket.freePoolCycleResetTime = null;
   poolBucket.freePoolUsedPct = 0;
   poolBucket.freePoolEnteredAt = null;
+  poolBucket.contributedFreePoolTotalPct = 0;
+  poolBucket.contributedFreePoolUsedPct = 0;
   poolBucket.lastSnapshotAt = nowIso;
   poolBucket.lastSnapshotBy = reportedBy || null;
 
@@ -544,15 +684,44 @@ export function reconcileBucketSnapshot(state, member, bucket, snapshotBucket, n
 
   if (activeMembers.length > 0 && totalPendingCost > 0) {
     // 100% if single active member; proportional split by weighted cost units if multiple concurrent
-    for (const m of activeMembers) {
-      const mBucket = m.buckets[bucket];
-      const share = mBucket.pendingCostUnits / totalPendingCost;
-      const alloc = roundPct(dropPct * share);
-      mBucket.attributedUsedPct = clampPct((mBucket.attributedUsedPct || 0) + alloc);
-      if (postWin.freePoolActive) {
+    if (postWin.freePoolActive) {
+      for (const m of activeMembers) {
+        const mBucket = m.buckets[bucket];
+        const share = mBucket.pendingCostUnits / totalPendingCost;
+        const alloc = roundPct(dropPct * share);
+        mBucket.attributedUsedPct = clampPct((mBucket.attributedUsedPct || 0) + alloc);
         mBucket.freePoolUsedPct = clampPct((mBucket.freePoolUsedPct || 0) + alloc);
+        mBucket.pendingCostUnits = 0;
       }
-      mBucket.pendingCostUnits = 0;
+    } else {
+      const contributedRem = Math.max(
+        0,
+        roundPct((poolBucket.contributedFreePoolTotalPct || 0) - (poolBucket.contributedFreePoolUsedPct || 0))
+      );
+      const pendingPlan = activeMembers.map((m) => {
+        const mBucket = m.buckets[bucket];
+        const share = mBucket.pendingCostUnits / totalPendingCost;
+        const alloc = roundPct(dropPct * share);
+        const effLim = getMemberEffectiveLimitPct(m, bucket);
+        const personalBefore = Math.max(0, roundPct((mBucket.attributedUsedPct || 0) - (mBucket.freePoolUsedPct || 0)));
+        const headroom = effLim !== null ? Math.max(0, roundPct(effLim - personalBefore)) : null;
+        const overflow = (effLim !== null && contributedRem > 0)
+          ? Math.max(0, roundPct(alloc - headroom))
+          : 0;
+        return { m, mBucket, alloc, overflow };
+      });
+      const totalOverflow = roundPct(pendingPlan.reduce((sum, item) => sum + item.overflow, 0));
+      for (const { mBucket, alloc, overflow } of pendingPlan) {
+        mBucket.attributedUsedPct = clampPct((mBucket.attributedUsedPct || 0) + alloc);
+        if (overflow > 0 && contributedRem > 0 && totalOverflow > 0) {
+          const fromFree = totalOverflow <= contributedRem
+            ? overflow
+            : roundPct(contributedRem * (overflow / totalOverflow));
+          mBucket.freePoolUsedPct = clampPct((mBucket.freePoolUsedPct || 0) + fromFree);
+          poolBucket.contributedFreePoolUsedPct = clampPct((poolBucket.contributedFreePoolUsedPct || 0) + fromFree);
+        }
+        mBucket.pendingCostUnits = 0;
+      }
     }
 
     // Calibrate EMA pctPerCostUnit for optimistic between-snapshot estimation
@@ -823,10 +992,265 @@ export function arbitrateUnattributedQuota(
   };
 }
 
-export function evaluateMemberDecision(state, member, { modelName, bucket, nowIso, offlinePendingByBucket } = {}) {
+/**
+ * Allow a member (or Master) in shared_pool mode to contribute an adjustable portion
+ * of their current remaining weekly quota to the Shared Free Quota Pool or directly gift
+ * it to another family member for the current weekly cycle.
+ */
+export function contributeQuota(
+  state,
+  caller,
+  { bucket, targetType, targetMemberId, amountPct, note = '', nowIso } = {}
+) {
+  if ((state.policy?.mode || 'shared_pool') !== 'shared_pool') {
+    return {
+      ok: false,
+      status: 400,
+      code: 'CONTRIBUTE_SHARED_POOL_ONLY',
+      error: '仅共享家庭周额度池模式（shared_pool）支持贡献或赠予剩余额度。',
+    };
+  }
+  if (caller.paused) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'MEMBER_PAUSED',
+      error: '您的账号当前处于暂停状态，无法转出或贡献额度。',
+    };
+  }
+
+  const targetBucket = parseStrictBucket(bucket);
+  if (!targetBucket) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_BUCKET',
+      error: '请指定有效的额度桶（gemini 或 thirdParty）。',
+    };
+  }
+
+  if (targetType !== 'free_pool' && targetType !== 'member') {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_TARGET_TYPE',
+      error: '请指定有效的去向（free_pool 或 member）。',
+    };
+  }
+
+  const n = Number(amountPct);
+  if (!Number.isFinite(n) || n <= 0) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_AMOUNT',
+      error: '转出额度必须为大于 0 的有效数值。',
+    };
+  }
+  const requestedCenti = Math.round(n * 100);
+  if (requestedCenti < 1) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_AMOUNT',
+      error: '转出额度不能小于 0.01%。',
+    };
+  }
+
+  if (!caller.buckets) caller.buckets = {};
+  if (!caller.buckets[targetBucket]) caller.buckets[targetBucket] = createEmptyBucketStats();
+  const poolBucket = state.pool[targetBucket] || createEmptyPoolBucket();
+  const poolRemPct = typeof poolBucket.remainingFraction === 'number' && Number.isFinite(poolBucket.remainingFraction)
+    ? roundPct(poolBucket.remainingFraction * 100)
+    : null;
+  const alreadyContributedRaw = Math.max(
+    0,
+    roundPct((poolBucket.contributedFreePoolTotalPct || 0) - (poolBucket.contributedFreePoolUsedPct || 0))
+  );
+  const effLim = getMemberEffectiveLimitPct(caller, targetBucket);
+  let maxPct;
+  if (effLim !== null) {
+    const personalUsed = getMemberPersonalUsedPct(state, caller, targetBucket);
+    const personalRem = Math.max(0, roundPct(effLim - personalUsed));
+    maxPct = targetType === 'free_pool' && poolRemPct !== null
+      ? Math.max(0, Math.min(personalRem, roundPct(poolRemPct - alreadyContributedRaw)))
+      : personalRem;
+  } else if (caller.role === 'master') {
+    const basePool = poolRemPct !== null ? poolRemPct : 100;
+    maxPct = targetType === 'free_pool'
+      ? Math.max(0, roundPct(basePool - alreadyContributedRaw))
+      : Math.max(0, basePool);
+  } else {
+    return {
+      ok: false,
+      status: 400,
+      code: 'UNLIMITED_MEMBER_CANNOT_CONTRIBUTE',
+      error: '您的该额度桶当前为不限额度，没有固定个人剩余额度可定量转出。如需调整请联系母号。',
+    };
+  }
+
+  const availableCenti = Math.max(0, Math.round(maxPct * 100));
+  if (availableCenti <= 0) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'NO_REMAINING_QUOTA',
+      error: `${BUCKET_LABELS[targetBucket]} 当前没有可转出的剩余额度。`,
+    };
+  }
+  if (requestedCenti > availableCenti) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'AMOUNT_EXCEEDS_REMAINING',
+      error: `转出额度（${fmtTrimPct(requestedCenti / 100)}%）超过当前可转出剩余额度（${fmtTrimPct(availableCenti / 100)}%）。`,
+    };
+  }
+
+  let target = null;
+  if (targetType === 'member') {
+    const targetId = String(targetMemberId || '').trim();
+    if (!targetId) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'TARGET_MEMBER_REQUIRED',
+        error: '请选择要赠予的家庭成员。',
+      };
+    }
+    if (targetId === caller.memberId) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'CANNOT_GIFT_SELF',
+        error: '不能将额度赠予给自己。',
+      };
+    }
+    target = state.members?.[targetId];
+    if (!target) {
+      return {
+        ok: false,
+        status: 404,
+        code: 'MEMBER_NOT_FOUND',
+        error: `未找到指定成员：${targetId}`,
+      };
+    }
+    if (target.paused) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'TARGET_MEMBER_PAUSED',
+        error: `目标成员「${target.displayName}」当前处于暂停状态，无法接收赠予额度。`,
+      };
+    }
+    const rel = normalizeResetReleasePolicy(state.policy);
+    if (
+      caller.role !== 'master' &&
+      target.limits?.[targetBucket] === 0 &&
+      Number(target.buckets?.[targetBucket]?.giftedInPct || 0) === 0 &&
+      !rel.freePoolAllowZeroCapMembers
+    ) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'TARGET_BUCKET_FORBIDDEN',
+        error: `母号当前已禁止向 0% 上限成员赠予 ${BUCKET_LABELS[targetBucket]}。`,
+      };
+    }
+    const targetEffLim = getMemberEffectiveLimitPct(target, targetBucket);
+    if (targetEffLim !== null) {
+      const headroomCenti = Math.max(0, Math.round((100 - targetEffLim) * 100));
+      if (requestedCenti > headroomCenti) {
+        return {
+          ok: false,
+          status: 400,
+          code: 'RECIPIENT_LIMIT_EXCEEDED',
+          error: `目标成员「${target.displayName}」当前有效上限为 ${fmtTrimPct(targetEffLim)}%，最多只能再接收 ${fmtTrimPct(headroomCenti / 100)}%（上限不超过 100%）。`,
+        };
+      }
+    }
+  }
+
+  const amount = requestedCenti / 100;
+  const effectiveNowIso = nowIso || new Date().toISOString();
+  const cleanNote = String(note || '').trim().slice(0, 120);
+  const donorBeforeLimit = effLim;
+  let donorAfterLimit = effLim;
+  let targetBeforeLimit = null;
+  let targetAfterLimit = null;
+
+  if (targetType === 'free_pool') {
+    caller.buckets[targetBucket].contributedToFreePoolPct = roundPct(
+      (caller.buckets[targetBucket].contributedToFreePoolPct || 0) + amount
+    );
+    poolBucket.contributedFreePoolTotalPct = clampPct((poolBucket.contributedFreePoolTotalPct || 0) + amount);
+    donorAfterLimit = getMemberEffectiveLimitPct(caller, targetBucket);
+  } else {
+    if (!target.buckets) target.buckets = {};
+    if (!target.buckets[targetBucket]) target.buckets[targetBucket] = createEmptyBucketStats();
+    targetBeforeLimit = getMemberEffectiveLimitPct(target, targetBucket);
+    caller.buckets[targetBucket].giftedOutPct = roundPct((caller.buckets[targetBucket].giftedOutPct || 0) + amount);
+    target.buckets[targetBucket].giftedInPct = roundPct((target.buckets[targetBucket].giftedInPct || 0) + amount);
+    donorAfterLimit = getMemberEffectiveLimitPct(caller, targetBucket);
+    targetAfterLimit = getMemberEffectiveLimitPct(target, targetBucket);
+  }
+
+  const contribId = `ctb_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const contribution = {
+    id: contribId,
+    bucket: targetBucket,
+    targetType,
+    amountPct: amount,
+    fromMemberId: caller.memberId,
+    fromDisplayName: caller.displayName,
+    toMemberId: target ? target.memberId : null,
+    toDisplayName: target ? target.displayName : '共享自由额度池',
+    donorBeforeLimit,
+    donorAfterLimit,
+    targetBeforeLimit,
+    targetAfterLimit,
+    note: cleanNote,
+    timestamp: effectiveNowIso,
+  };
+
+  if (!Array.isArray(state.contributions)) state.contributions = [];
+  pushCapped(state.contributions, contribution, 50);
+
+  const eventMessage = targetType === 'free_pool'
+    ? `成员「${caller.displayName}」向共享自由额度池贡献了 ${BUCKET_LABELS[targetBucket]} ${amount.toFixed(2)}%${cleanNote ? `（备注：${cleanNote}）` : ''}。`
+    : `成员「${caller.displayName}」将 ${BUCKET_LABELS[targetBucket]} ${amount.toFixed(2)}% 赠予给「${target.displayName}」${cleanNote ? `（备注：${cleanNote}）` : ''}。`;
+
+  pushCapped(
+    state.events,
+    {
+      id: `evt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      type: 'quota_contributed',
+      bucket: targetBucket,
+      targetType,
+      memberId: caller.memberId,
+      targetMemberId: target ? target.memberId : null,
+      amountPct: amount,
+      note: cleanNote,
+      message: eventMessage,
+      timestamp: effectiveNowIso,
+    },
+    100
+  );
+
+  return { ok: true, contribution };
+}
+
+export function evaluateMemberDecision(
+  state,
+  member,
+  { modelName, bucket, nowIso, offlinePendingByBucket, clientVersion, env } = {}
+) {
   const effectiveNowIso = nowIso || new Date().toISOString();
   const nowMs = Date.parse(effectiveNowIso) || Date.now();
   const policy = state.policy || DEFAULT_POLICY;
+  const updatePolicy = normalizeUpdatePolicy(policy, env);
+  const effectiveClientVersion = clientVersion || member.clientVersion || '0.0.0';
+  const updateRequired = isVersionOutdated(effectiveClientVersion, updatePolicy);
   const blockedBuckets = [];
   const bucketDetails = {};
 
@@ -834,58 +1258,120 @@ export function evaluateMemberDecision(state, member, { modelName, bucket, nowIs
     const poolBucket = state.pool[b] || createEmptyPoolBucket();
     const mb = member.buckets?.[b] || createEmptyBucketStats();
     const extraUnits = Number(offlinePendingByBucket?.[b]?.costUnits || 0);
-    const usedPct = policy.mode === 'individual'
+    const pendingEst = policy.mode === 'individual'
+      ? 0
+      : estimateCappedPendingPct(poolBucket, (mb.pendingCostUnits || 0) + extraUnits, mb.attributedUsedPct || 0);
+    const totalUsedPct = policy.mode === 'individual'
       ? getMemberEffectiveUsedPct(state, member, b)
-      : clampPct(
-          (mb.attributedUsedPct || 0) +
-          estimateCappedPendingPct(poolBucket, (mb.pendingCostUnits || 0) + extraUnits, mb.attributedUsedPct || 0)
-        );
-    const limitPct = member.limits?.[b]; // null = unlimited, number 0..100
+      : clampPct((mb.attributedUsedPct || 0) + pendingEst);
+    const baseLimitPct = member.limits?.[b] === undefined ? null : member.limits[b];
+    const effLim = getMemberEffectiveLimitPct(member, b);
+    const basePersonal = Math.max(0, roundPct((mb.attributedUsedPct || 0) - (mb.freePoolUsedPct || 0)));
+    const personalHeadroom = effLim !== null ? Math.max(0, roundPct(effLim - basePersonal)) : null;
+    const personalUsedPct = policy.mode === 'individual'
+      ? totalUsedPct
+      : (effLim !== null
+          ? clampPct(basePersonal + Math.min(pendingEst, personalHeadroom))
+          : clampPct(basePersonal + pendingEst));
+    const pendingOverflow = policy.mode !== 'individual' && effLim !== null
+      ? Math.max(0, roundPct(pendingEst - personalHeadroom))
+      : 0;
+    const remainingPersonalPct = effLim !== null ? roundPct(Math.max(0, effLim - personalUsedPct)) : null;
     const poolRemainingPct = typeof poolBucket.remainingFraction === 'number'
       ? roundPct(poolBucket.remainingFraction * 100)
       : null;
     const reserveFloorPct = Number(policy.reserveFloorPct?.[b] ?? 0);
     const win = computeBucketResetWindow(poolBucket, policy, b, nowMs);
+    const contribFp = getContributedFreePoolStatus(state, b);
+    const contribAvailAfterPending = Math.max(0, roundPct(contribFp.remainingPct - pendingOverflow));
 
     let bucketBlocked = false;
     let bucketReason = '';
     let bucketCode = win.freePoolActive ? 'OK_FREE_POOL' : 'OK';
+    let freePoolActive = win.freePoolActive;
+    let freePoolSource = win.freePoolActive
+      ? (contribFp.active ? 'both' : 'reset_window')
+      : (contribFp.active ? 'contributed' : 'none');
+    let freePoolRemainingPct = win.freePoolActive
+      ? win.freePoolRemainingPct
+      : (contribFp.active ? contribFp.remainingPct : 0);
 
     const enforceOnThisMember = member.role !== 'master' || Boolean(policy.allowMasterSelfBlock);
+    const isReserveFloorHit =
+      policy.mode === 'shared_pool' &&
+      member.role !== 'master' &&
+      poolRemainingPct !== null &&
+      reserveFloorPct > 0 &&
+      poolRemainingPct <= reserveFloorPct;
 
     if (enforceOnThisMember) {
       if (member.paused) {
         bucketBlocked = true;
         bucketCode = 'MEMBER_PAUSED';
         bucketReason = `母号已暂停成员「${member.displayName}」的使用权限，无法继续消耗额度。`;
+        freePoolActive = false;
+      } else if (member.role !== 'master' && updateRequired) {
+        bucketBlocked = true;
+        bucketCode = 'UPDATE_REQUIRED';
+        const notePart = updatePolicy.updateMessage ? `（更新说明：${updatePolicy.updateMessage}）` : '';
+        bucketReason = `当前插件版本 v${String(effectiveClientVersion).replace(/^v/i, '')} 低于母号要求的最低版本 v${updatePolicy.minRequiredVersion}${notePart}。请打开 Family Quota Guard 面板，点击「立即强制热更新」升级后再继续使用。`;
+        freePoolActive = false;
       } else if (win.freePoolActive) {
-        if (typeof limitPct === 'number' && Number.isFinite(limitPct) && limitPct === 0 && !win.freePoolAllowZeroCapMembers) {
+        if (typeof effLim === 'number' && Number.isFinite(effLim) && effLim === 0 && !win.freePoolAllowZeroCapMembers) {
           bucketBlocked = true;
           bucketCode = 'BUCKET_FORBIDDEN';
           bucketReason = `母号已禁止成员「${member.displayName}」使用 ${BUCKET_LABELS[b]}（上限 0%）。`;
+          freePoolActive = false;
         } else {
           bucketBlocked = false;
           bucketCode = 'OK_FREE_POOL';
           bucketReason = '';
+          freePoolActive = true;
+          freePoolSource = contribFp.active ? 'both' : 'reset_window';
+          freePoolRemainingPct = win.freePoolRemainingPct;
         }
-      } else if (typeof limitPct === 'number' && Number.isFinite(limitPct) && usedPct >= limitPct) {
-        bucketBlocked = true;
-        bucketCode = limitPct === 0 ? 'BUCKET_FORBIDDEN' : 'MEMBER_LIMIT_EXCEEDED';
-        if (limitPct === 0) {
+      } else if (typeof effLim === 'number' && Number.isFinite(effLim) && (basePersonal + pendingEst) >= effLim) {
+        if (effLim === 0 && !win.freePoolAllowZeroCapMembers) {
+          bucketBlocked = true;
+          bucketCode = 'BUCKET_FORBIDDEN';
           bucketReason = `母号已禁止成员「${member.displayName}」使用 ${BUCKET_LABELS[b]}（上限 0%）。`;
+          freePoolActive = false;
+        } else if (policy.mode === 'shared_pool' && contribFp.rawRemainingPct > 0) {
+          if (isReserveFloorHit) {
+            bucketBlocked = true;
+            bucketCode = 'RESERVE_FLOOR_REACHED';
+            bucketReason = `共享家庭池 ${BUCKET_LABELS[b]} 剩余 ${poolRemainingPct.toFixed(1)}% 已触及母号预留底线 ${reserveFloorPct.toFixed(1)}%，子成员已暂停消耗（重置时间：${formatResetTime(poolBucket.cycleResetTime)}）。`;
+            freePoolActive = false;
+          } else if (contribFp.remainingPct > 0 && pendingOverflow < contribFp.remainingPct) {
+            bucketBlocked = false;
+            bucketCode = 'OK_FREE_POOL';
+            bucketReason = '';
+            freePoolActive = true;
+            freePoolSource = 'contributed';
+            freePoolRemainingPct = contribAvailAfterPending;
+          } else {
+            bucketBlocked = true;
+            bucketCode = effLim === 0 ? 'BUCKET_FORBIDDEN' : 'MEMBER_LIMIT_EXCEEDED';
+            bucketReason = effLim === 0
+              ? `母号已禁止成员「${member.displayName}」使用 ${BUCKET_LABELS[b]}（上限 0%）。`
+              : `已达到 ${BUCKET_LABELS[b]} 有效上限（已用 ${personalUsedPct.toFixed(1)}% / 上限 ${effLim.toFixed(1)}%），且成员贡献自由池已耗尽（重置时间：${formatResetTime(poolBucket.cycleResetTime)}）。`;
+            freePoolActive = false;
+          }
         } else {
-          bucketReason = `已达到母号设置的 ${BUCKET_LABELS[b]} 阈值：当前已用 ${usedPct.toFixed(1)}% / 上限 ${limitPct.toFixed(1)}%（重置时间：${formatResetTime(poolBucket.cycleResetTime)}）。`;
+          bucketBlocked = true;
+          bucketCode = effLim === 0 ? 'BUCKET_FORBIDDEN' : 'MEMBER_LIMIT_EXCEEDED';
+          if (effLim === 0) {
+            bucketReason = `母号已禁止成员「${member.displayName}」使用 ${BUCKET_LABELS[b]}（上限 0%）。`;
+          } else {
+            bucketReason = `已达到母号设置的 ${BUCKET_LABELS[b]} 阈值：当前已用 ${personalUsedPct.toFixed(1)}% / 上限 ${effLim.toFixed(1)}%（重置时间：${formatResetTime(poolBucket.cycleResetTime)}）。`;
+          }
+          freePoolActive = false;
         }
-      } else if (
-        policy.mode === 'shared_pool' &&
-        member.role !== 'master' &&
-        poolRemainingPct !== null &&
-        reserveFloorPct > 0 &&
-        poolRemainingPct <= reserveFloorPct
-      ) {
+      } else if (isReserveFloorHit) {
         bucketBlocked = true;
         bucketCode = 'RESERVE_FLOOR_REACHED';
         bucketReason = `共享家庭池 ${BUCKET_LABELS[b]} 剩余 ${poolRemainingPct.toFixed(1)}% 已触及母号预留底线 ${reserveFloorPct.toFixed(1)}%，子成员已暂停消耗（重置时间：${formatResetTime(poolBucket.cycleResetTime)}）。`;
+        freePoolActive = false;
       }
     }
 
@@ -894,8 +1380,12 @@ export function evaluateMemberDecision(state, member, { modelName, bucket, nowIs
     }
 
     bucketDetails[b] = {
-      usedPct,
-      limitPct: limitPct === undefined ? null : limitPct,
+      usedPct: totalUsedPct,
+      personalUsedPct,
+      remainingPersonalPct,
+      limitPct: effLim,
+      effectiveLimitPct: effLim,
+      baseLimitPct,
       poolRemainingPct,
       reserveFloorPct,
       resetTime: poolBucket.cycleResetTime,
@@ -903,15 +1393,21 @@ export function evaluateMemberDecision(state, member, { modelName, bucket, nowIs
         ? roundPct(poolBucket.fiveHourRemainingFraction * 100)
         : null,
       fiveHourResetTime: poolBucket.fiveHourResetTime,
-      freePoolActive: win.freePoolActive,
-      freePoolRemainingPct: win.freePoolRemainingPct,
+      freePoolActive,
+      freePoolSource,
+      freePoolRemainingPct,
+      contributedFreePoolRemainingPct: contribFp.remainingPct,
       noticeActive: win.noticeActive,
       msUntilReset: win.msUntilReset,
+      updateRequired: member.role !== 'master' && updateRequired,
+      minRequiredVersion: updatePolicy.minRequiredVersion,
       blocked: bucketBlocked,
       code: bucketCode,
       reason: bucketReason,
     };
   }
+
+  const isMemberUpdateRequired = member.role !== 'master' && updateRequired;
 
   if (bucket) {
     const targetBucket = normalizeBucket(bucket);
@@ -922,7 +1418,10 @@ export function evaluateMemberDecision(state, member, { modelName, bucket, nowIs
       code: target.code,
       reason: target.reason,
       freePoolActive: target.freePoolActive,
+      freePoolSource: target.freePoolSource,
       freePoolRemainingPct: target.freePoolRemainingPct,
+      updateRequired: isMemberUpdateRequired,
+      minRequiredVersion: updatePolicy.minRequiredVersion,
       blockedBuckets,
       buckets: bucketDetails,
       evaluatedAt: effectiveNowIso,
@@ -938,7 +1437,10 @@ export function evaluateMemberDecision(state, member, { modelName, bucket, nowIs
       code: target.code,
       reason: target.reason,
       freePoolActive: target.freePoolActive,
+      freePoolSource: target.freePoolSource,
       freePoolRemainingPct: target.freePoolRemainingPct,
+      updateRequired: isMemberUpdateRequired,
+      minRequiredVersion: updatePolicy.minRequiredVersion,
       blockedBuckets,
       buckets: bucketDetails,
       evaluatedAt: effectiveNowIso,
@@ -961,7 +1463,10 @@ export function evaluateMemberDecision(state, member, { modelName, bucket, nowIs
       code: bDetail.code,
       reason,
       freePoolActive: false,
+      freePoolSource: 'none',
       freePoolRemainingPct: 0,
+      updateRequired: isMemberUpdateRequired,
+      minRequiredVersion: updatePolicy.minRequiredVersion,
       blockedBuckets,
       buckets: bucketDetails,
       evaluatedAt: effectiveNowIso,
@@ -975,9 +1480,14 @@ export function evaluateMemberDecision(state, member, { modelName, bucket, nowIs
     code: anyFree ? 'OK_FREE_POOL' : 'OK',
     reason: '',
     freePoolActive: anyFree,
+    freePoolSource: anyFree
+      ? (bucketDetails.gemini.freePoolActive ? bucketDetails.gemini.freePoolSource : bucketDetails.thirdParty.freePoolSource)
+      : 'none',
     freePoolRemainingPct: anyFree
       ? Math.max(bucketDetails.gemini.freePoolRemainingPct || 0, bucketDetails.thirdParty.freePoolRemainingPct || 0)
       : 0,
+    updateRequired: isMemberUpdateRequired,
+    minRequiredVersion: updatePolicy.minRequiredVersion,
     blockedBuckets,
     buckets: bucketDetails,
     evaluatedAt: effectiveNowIso,

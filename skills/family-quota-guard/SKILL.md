@@ -20,6 +20,8 @@ description: 管理 Google 家庭组周额度同步、母号阈值限额、预�
 - `quota_manage_member`：母号调整成员 Gemini / Claude(3P) 周额度阈值（`0` = 禁止使用，`null` = 不限）、暂停/恢复、重置用量或移除成员。
 - `quota_update_policy`：母号切换 `shared_pool` / `individual` 模式、修改预留底线 %、离线宽限策略以及 `resetReleasePolicy`（重置前消息提醒与共享自由额度池规则）。
 - `quota_arbitrate_unattributed`：母号手动仲裁未归因额度，将指定额度桶的未归因消耗平摊给家庭组成员（支持部分平摊、排除母号、指定成员列表与审计备注）。
+- `quota_contribute_quota`：成员或母号在共享池模式下将当前剩余周额度贡献至「共享自由额度池」或定向赠予给指定家庭成员（仅本周期有效，精确到 `0.01%`）。
+- `quota_push_update`：母号推送目标版本并开启「强制更新后使用」（低版本成员含 v1.3.1 旧版将被拦截直至完成一键热更新）。
 - `quota_get_audit`：母号查看异常告警（无归因消耗）、审计事件与历史周周期归档。
 - `quota_check_update`：从 GitHub 仓库（`TomSonny/FamilyGroup` `main`）检查新版本。
 - `quota_hot_update`：从 GitHub 拉取并热更新插件（不覆盖 `node_modules` 与成员凭证，完成后自动重载 MCP）。

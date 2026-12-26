@@ -2,7 +2,9 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { loadConfig, loadState, normalizeWorkerUrl, PLUGIN_ROOT, saveState } from './config.mjs';
+import { compareSemver, loadConfig, loadState, normalizeWorkerUrl, PLUGIN_ROOT, saveState } from './config.mjs';
+
+export { compareSemver };
 
 export const DEFAULT_REPO = 'TomSonny/FamilyGroup';
 export const DEFAULT_BRANCH = 'main';
@@ -10,29 +12,6 @@ export const UPDATE_CHECK_INTERVAL_MS = 6 * 3600_000;
 
 const RUNTIME_FILES = ['plugin.json', 'mcp_config.json', 'hooks.json', 'README.md'];
 const RUNTIME_DIRS = ['assets', 'dist', 'hooks', 'rules', 'skills', 'src'];
-
-export function compareSemver(a, b) {
-  const parse = (v) =>
-    String(v || '0.0.0')
-      .trim()
-      .replace(/^v/i, '')
-      .split('-')[0]
-      .split('.')
-      .map((n) => {
-        const parsed = parseInt(n, 10);
-        return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
-      });
-  const pa = parse(a);
-  const pb = parse(b);
-  const len = Math.max(pa.length, pb.length, 3);
-  for (let i = 0; i < len; i++) {
-    const da = pa[i] ?? 0;
-    const db = pb[i] ?? 0;
-    if (da > db) return 1;
-    if (da < db) return -1;
-  }
-  return 0;
-}
 
 export function readLocalVersion(pluginRoot = PLUGIN_ROOT) {
   try {
@@ -74,7 +53,7 @@ function readDepsJson(dir) {
   }
 }
 
-async function fetchRemoteManifest(repoSlug, branch, timeoutMs) {
+async function fetchRemoteManifest(repoSlug, branch, timeoutMs, { minExpectedVersion = null } = {}) {
   const rawUrl = `https://raw.githubusercontent.com/${repoSlug}/${encodeURIComponent(branch)}/plugin.json?t=${Date.now()}`;
   try {
     const res = await fetch(rawUrl, {
@@ -82,7 +61,11 @@ async function fetchRemoteManifest(repoSlug, branch, timeoutMs) {
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (res.ok) {
-      return await res.json();
+      const parsed = await res.json();
+      const rawVer = String(parsed?.version || '').trim();
+      if (!minExpectedVersion || !rawVer || compareSemver(rawVer, minExpectedVersion) >= 0) {
+        return parsed;
+      }
     }
   } catch {
     // try GitHub API fallback below
@@ -193,8 +176,11 @@ export async function checkForUpdate({
   }
 
   if (!remoteVersion) {
+    const minExpectedVersion = dataDir
+      ? (loadState(dataDir)?.cachedPolicy?.updatePolicy?.minRequiredVersion || null)
+      : null;
     const [manifest, commitInfo] = await Promise.all([
-      fetchRemoteManifest(repoSlug, branch, timeoutMs),
+      fetchRemoteManifest(repoSlug, branch, timeoutMs, { minExpectedVersion }),
       fetchLatestCommitInfo(repoSlug, branch),
     ]);
     remoteVersion = String(manifest?.version || '').trim();

@@ -1,4 +1,4 @@
-import { normalizeWorkerUrl } from './config.mjs';
+import { getCurrentPluginVersion, normalizeWorkerUrl } from './config.mjs';
 
 export class SyncHttpError extends Error {
   constructor(message, { status = 0, code = 'NETWORK_ERROR', authError = false, reachable = false } = {}) {
@@ -14,6 +14,7 @@ export class SyncHttpError extends Error {
 async function requestJson(url, { method = 'GET', token = '', body, timeoutMs = 6000 } = {}) {
   const headers = {
     accept: 'application/json',
+    'x-fqg-client-version': getCurrentPluginVersion(),
   };
   if (token) {
     headers.authorization = `Bearer ${token}`;
@@ -157,6 +158,22 @@ export function createSyncClient(config = {}) {
     },
     arbitrate(payload, timeoutMs = 6000) {
       return requestJson(`${baseUrl()}/api/families/${fid()}/arbitrate`, {
+        method: 'POST',
+        token: token(),
+        body: payload,
+        timeoutMs,
+      });
+    },
+    contributeQuota(payload, timeoutMs = 6000) {
+      return requestJson(`${baseUrl()}/api/families/${fid()}/contribute`, {
+        method: 'POST',
+        token: token(),
+        body: payload,
+        timeoutMs,
+      });
+    },
+    pushUpdate(payload, timeoutMs = 8000) {
+      return requestJson(`${baseUrl()}/api/families/${fid()}/updates/push`, {
         method: 'POST',
         token: token(),
         body: payload,

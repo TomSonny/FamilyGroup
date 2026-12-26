@@ -1,16 +1,16 @@
 import {
   appendHookLog,
   appendOutbox,
+  getCurrentPluginVersion,
   loadConfig,
   loadState,
-  PLUGIN_VERSION,
   pruneOutboxByTurnIds,
   readOutbox,
   resolveDataDir,
   saveState,
 } from '../src/config.mjs';
 import { applyServerStateSnapshot } from '../src/manager.mjs';
-import { collectResetNotices, evaluateLocalDecision } from '../src/policyEngine.mjs';
+import { collectResetNotices, collectUpdateNotices, evaluateLocalDecision } from '../src/policyEngine.mjs';
 import { createSyncClient, SyncHttpError } from '../src/syncClient.mjs';
 import {
   extractNewTranscriptEvents,
@@ -123,7 +123,7 @@ function resolveEffectiveModel(payload, state, nowMs, { allowLastContext = false
   return { modelName: rawModel, bucket: undefined };
 }
 
-function emitPendingNotices(dataDir, state, { conversationId, nowMs, decision }) {
+function emitPendingNotices(dataDir, state, { config, conversationId, nowMs, decision }) {
   const existing = state.debouncedNotices && typeof state.debouncedNotices === 'object' ? state.debouncedNotices : {};
   const newEntries = [];
   const messages = [];
@@ -135,6 +135,15 @@ function emitPendingNotices(dataDir, state, { conversationId, nowMs, decision })
     if (!existing[key]) {
       newEntries.push(key);
       messages.push(n.message);
+    }
+  }
+
+  const updateNotices = collectUpdateNotices({ config, state, pluginVersion: getCurrentPluginVersion() });
+  for (const u of updateNotices) {
+    const key = `update_notice:${convKey}:${u.minRequiredVersion}:${u.pushedAt || ''}`;
+    if (!existing[key]) {
+      newEntries.push(key);
+      messages.push(u.message);
     }
   }
 
@@ -186,6 +195,7 @@ async function handleSessionStart(payload, dataDir) {
     if (payload?.conversationId) {
       const state = loadState(dataDir);
       return emitPendingNotices(dataDir, state, {
+        config,
         conversationId: payload.conversationId,
         nowMs: Date.now(),
         decision: null,
@@ -234,6 +244,7 @@ async function handlePreInvocation(payload, dataDir) {
     }
     if (invocationNum === 0) {
       return emitPendingNotices(dataDir, state, {
+        config,
         conversationId: payload.conversationId || '',
         nowMs,
         decision: null,
@@ -244,7 +255,9 @@ async function handlePreInvocation(payload, dataDir) {
 
   let isOffline = false;
   let serverAuthChecked = false;
+  const needsShimRefresh = Boolean(state.cachedMemberState?.legacyForceUpdateShim);
   const shouldSync =
+    needsShimRefresh ||
     (invocationNum === 0 && isStale) ||
     (invocationNum > 0 && (!Number.isFinite(lastOkMs) || nowMs - lastOkMs >= 60_000));
 
@@ -261,7 +274,7 @@ async function handlePreInvocation(payload, dataDir) {
           modelName: effectiveModelName,
           bucket: resolvedBucket,
           offlinePending: residualPending,
-          clientVersion: PLUGIN_VERSION,
+          clientVersion: getCurrentPluginVersion(),
         }, 2400);
         const confirmed = new Set([...(rep.acceptedTurnIds || []), ...(rep.duplicateTurnIds || [])]);
         if (confirmed.size > 0) {
@@ -278,7 +291,7 @@ async function handlePreInvocation(payload, dataDir) {
           modelName: effectiveModelName,
           bucket: resolvedBucket,
           clientTime: new Date(nowMs).toISOString(),
-          hookVersion: PLUGIN_VERSION,
+          hookVersion: getCurrentPluginVersion(),
           offlinePending: state.localOfflinePending,
         }, 2400);
         applyServerStateSnapshot(state, authRes);
@@ -307,6 +320,7 @@ async function handlePreInvocation(payload, dataDir) {
     bucket: resolvedBucket,
     nowMs,
     isOffline: serverAuthChecked ? false : isOffline,
+    pluginVersion: getCurrentPluginVersion(),
   });
 
   // Update cachedDecision and lastInvocationContext for fast PreToolUse enforcement
@@ -337,6 +351,7 @@ async function handlePreInvocation(payload, dataDir) {
 
   if (invocationNum === 0) {
     return emitPendingNotices(dataDir, state, {
+      config,
       conversationId: payload.conversationId || '',
       nowMs,
       decision,
@@ -376,6 +391,7 @@ async function handlePreToolUse(payload, dataDir) {
     bucket: resolvedBucket,
     nowMs,
     isOffline,
+    pluginVersion: getCurrentPluginVersion(),
   });
 
   if (!decision.allowed) {
@@ -433,7 +449,7 @@ async function handlePostInvocation(payload, dataDir) {
       events: batch,
       fromHook: true,
       modelName: payload.modelName || '',
-      clientVersion: PLUGIN_VERSION,
+      clientVersion: getCurrentPluginVersion(),
     }, 2800);
     const confirmed = new Set([...(rep.acceptedTurnIds || []), ...(rep.duplicateTurnIds || [])]);
     if (confirmed.size > 0) {

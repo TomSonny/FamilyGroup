@@ -4,7 +4,7 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 
-const app = new App({ name: 'Family Quota Guard', version: '1.3.1' }, {});
+const app = new App({ name: 'Family Quota Guard', version: '1.3.2' }, {});
 
 const uiState = {
   data: null,
@@ -22,6 +22,20 @@ const uiState = {
     amountInput: '',
     selectedMemberIds: null,
     note: '',
+  },
+  contribute: {
+    open: false,
+    bucket: 'gemini',
+    targetType: 'free_pool', // 'free_pool' | 'member'
+    targetMemberId: '',
+    amountInput: '',
+    note: '',
+  },
+  pushUpdate: {
+    minVersion: '',
+    forceUpdate: true,
+    message: '',
+    initialized: false,
   },
 };
 
@@ -593,6 +607,288 @@ function renderArbitrationPanel(data) {
   `;
 }
 
+function getContributeResolvedState(data) {
+  const bucket = uiState.contribute.bucket === 'thirdParty' ? 'thirdParty' : 'gemini';
+  const bucketLabel = bucket === 'thirdParty' ? 'Claude / GPT 3P' : 'Gemini';
+  const targetType = uiState.contribute.targetType === 'member' ? 'member' : 'free_pool';
+  const mode = data?.policy?.mode || 'shared_pool';
+  const self = data?.memberState || {};
+  const isMaster = data?.config?.role === 'master';
+  const poolBucket = data?.poolState?.[bucket] || {};
+  const fp = poolBucket.freePool || {};
+  const poolRemPct = typeof poolBucket.remainingPct === 'number' && Number.isFinite(poolBucket.remainingPct)
+    ? poolBucket.remainingPct
+    : null;
+  const alreadyContributedRaw = Math.max(
+    0,
+    Number(fp.contributedRawRemainingPct ?? Math.max(0, Number(fp.contributedTotalPct || 0) - Number(fp.contributedUsedPct || 0)))
+  );
+
+  const effLim = self.effectiveLimits && self.effectiveLimits[bucket] !== undefined
+    ? self.effectiveLimits[bucket]
+    : (self.limits?.[bucket] ?? null);
+  const personalUsed = typeof self.usage?.[bucket]?.personalUsedPct === 'number'
+    ? self.usage[bucket].personalUsedPct
+    : Math.max(0, Number(self.usage?.[bucket]?.usedPct || 0) - Number(self.usage?.[bucket]?.freePoolUsedPct || 0));
+
+  let canDonorContribute = true;
+  let maxPct = 0;
+  let donorBlockMsg = '';
+  if (mode !== 'shared_pool') {
+    canDonorContribute = false;
+    donorBlockMsg = '当前为独立额度模式，仅共享家庭周额度池模式支持贡献或赠予额度。';
+  } else if (self.paused) {
+    canDonorContribute = false;
+    donorBlockMsg = '您的账号当前处于暂停状态，无法贡献或赠予额度。';
+  } else if (effLim !== null && Number.isFinite(Number(effLim))) {
+    const personalRem = Math.max(0, Math.round((Number(effLim) - personalUsed) * 100) / 100);
+    maxPct = targetType === 'free_pool' && poolRemPct !== null
+      ? Math.max(0, Math.round(Math.min(personalRem, Math.max(0, poolRemPct - alreadyContributedRaw)) * 100) / 100)
+      : personalRem;
+  } else if (isMaster) {
+    const basePool = poolRemPct !== null ? poolRemPct : 100;
+    maxPct = targetType === 'free_pool'
+      ? Math.max(0, Math.round(Math.max(0, basePool - alreadyContributedRaw) * 100) / 100)
+      : Math.max(0, Math.round(basePool * 100) / 100);
+  } else {
+    canDonorContribute = false;
+    donorBlockMsg = `您的 ${bucketLabel} 当前为不限额度，没有固定个人剩余额度可定量转出。`;
+  }
+
+  const maxCenti = Math.max(0, Math.round(maxPct * 100));
+  const rawPeers = Array.isArray(data?.peers) ? data.peers : [];
+  const allowZeroCap = data?.policy?.resetReleasePolicy?.freePoolAllowZeroCapMembers !== false;
+  const eligiblePeers = rawPeers.filter((peer) => {
+    if (!peer || peer.isSelf || peer.paused) return false;
+    return true;
+  });
+
+  let targetPeer = null;
+  if (targetType === 'member') {
+    targetPeer = eligiblePeers.find((peer) => peer.memberId === uiState.contribute.targetMemberId) || eligiblePeers[0] || null;
+  }
+
+  const amountStr = String(uiState.contribute.amountInput ?? '').trim();
+  const parsedAmount = amountStr === '' ? 0 : Number(amountStr);
+  const requestedCenti = Number.isFinite(parsedAmount) && parsedAmount > 0 ? Math.round(parsedAmount * 100) : 0;
+
+  let errorMsg = '';
+  if (!canDonorContribute) {
+    errorMsg = donorBlockMsg;
+  } else if (maxCenti <= 0) {
+    errorMsg = `${bucketLabel} 当前没有可转出的剩余额度。`;
+  } else if (targetType === 'member' && !targetPeer) {
+    errorMsg = '当前没有可接收赠予的其他活跃成员。';
+  } else if (targetType === 'member' && targetPeer && !isMaster && targetPeer.limits?.[bucket] === 0 && (targetPeer.effectiveLimits?.[bucket] ?? 0) === 0 && !allowZeroCap) {
+    errorMsg = `母号当前已禁止向 0% 上限成员「${targetPeer.displayName}」赠予 ${bucketLabel}。`;
+  } else if (amountStr === '' || !Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+    errorMsg = '请拖动滑块或输入要贡献/赠予的额度百分比。';
+  } else if (requestedCenti < 1) {
+    errorMsg = '转出额度不能小于 0.01%。';
+  } else if (requestedCenti > maxCenti) {
+    errorMsg = `超出当前可转出剩余额度（${fmtPct(maxCenti / 100)}）。`;
+  } else if (targetType === 'member' && targetPeer) {
+    const targetEff = targetPeer.effectiveLimits?.[bucket];
+    if (typeof targetEff === 'number' && Number.isFinite(targetEff)) {
+      const headroomCenti = Math.max(0, Math.round((100 - targetEff) * 100));
+      if (requestedCenti > headroomCenti) {
+        errorMsg = `「${targetPeer.displayName}」当前有效上限 ${fmtPct(targetEff)}，最多可再接收 ${fmtPct(headroomCenti / 100)}。`;
+      }
+    }
+  }
+
+  const amountPct = requestedCenti / 100;
+  const beforeDonorLimit = effLim !== null && Number.isFinite(Number(effLim)) ? Number(effLim) : null;
+  const afterDonorLimit = beforeDonorLimit !== null ? Math.max(0, Math.round((beforeDonorLimit - amountPct) * 100) / 100) : null;
+  const beforeTargetLimit = targetPeer && typeof targetPeer.effectiveLimits?.[bucket] === 'number'
+    ? targetPeer.effectiveLimits[bucket]
+    : null;
+  const afterTargetLimit = beforeTargetLimit !== null ? Math.min(100, Math.round((beforeTargetLimit + amountPct) * 100) / 100) : null;
+  const afterFreePoolRem = Math.round((alreadyContributedRaw + amountPct) * 100) / 100;
+
+  return {
+    bucket,
+    bucketLabel,
+    targetType,
+    isMaster,
+    maxPct: maxCenti / 100,
+    maxCenti,
+    eligiblePeers,
+    targetPeer,
+    amountPct,
+    requestedCenti,
+    beforeDonorLimit,
+    afterDonorLimit,
+    beforeTargetLimit,
+    afterTargetLimit,
+    alreadyContributedRaw,
+    afterFreePoolRem,
+    errorMsg,
+    canDonorContribute,
+  };
+}
+
+function buildContribPreviewHtml(c) {
+  if (c.errorMsg) {
+    return `<span class="fqg-muted" style="color:var(--fg-danger);">${esc(c.errorMsg)}</span>`;
+  }
+  const donorPart = c.afterDonorLimit !== null
+    ? `您的有效上限将从 <strong>${fmtPct(c.beforeDonorLimit)}</strong> 调整为 <strong>${fmtPct(c.afterDonorLimit)}</strong>`
+    : '将从共享可用余量中拨出';
+  if (c.targetType === 'free_pool') {
+    return `预览：贡献 <strong>${c.amountPct.toFixed(2).replace(/\.?0+$/, '')}%</strong> <strong>${esc(c.bucketLabel)}</strong> 至 <strong>共享自由额度池</strong>（${donorPart}，自由池贡献余额预计 <strong>${fmtPct(c.afterFreePoolRem)}</strong>，本周期内全员超额可用，不突破母号预留底线）。`;
+  }
+  const targetPart = c.afterTargetLimit !== null
+    ? `「${esc(c.targetPeer.displayName)}」有效上限 <strong>${fmtPct(c.beforeTargetLimit)} → ${fmtPct(c.afterTargetLimit)}</strong>`
+    : `「${esc(c.targetPeer.displayName)}」（当前不限额）`;
+  return `预览：将 <strong>${c.amountPct.toFixed(2).replace(/\.?0+$/, '')}%</strong> <strong>${esc(c.bucketLabel)}</strong> 赠予给 ${targetPart}（${donorPart}，仅本周期有效）。`;
+}
+
+function syncContributePreview() {
+  if (!uiState.data) return;
+  const c = getContributeResolvedState(uiState.data);
+  const previewEl = document.getElementById('contrib-preview');
+  if (previewEl) {
+    previewEl.innerHTML = buildContribPreviewHtml(c);
+  }
+  const submitBtn = document.getElementById('contrib-submit');
+  if (submitBtn) {
+    submitBtn.disabled = Boolean(uiState.busy || c.errorMsg);
+  }
+  const rangeEl = document.getElementById('contrib-range');
+  if (rangeEl && document.activeElement !== rangeEl) {
+    rangeEl.value = c.requestedCenti > 0 ? String(Math.min(c.maxPct, c.amountPct)) : '0';
+  }
+  const amtEl = document.getElementById('contrib-amount');
+  if (amtEl && document.activeElement !== amtEl) {
+    amtEl.value = uiState.contribute.amountInput;
+  }
+}
+
+function computeBucketAvailableForContribute(data, bucket) {
+  const prevBucket = uiState.contribute.bucket;
+  const prevType = uiState.contribute.targetType;
+  uiState.contribute.bucket = bucket;
+  const maxPct = getContributeResolvedState(data).maxPct;
+  uiState.contribute.bucket = prevBucket;
+  uiState.contribute.targetType = prevType;
+  return maxPct;
+}
+
+function renderContributePanel(data, { collapsible = false } = {}) {
+  if ((data?.policy?.mode || 'shared_pool') !== 'shared_pool') return '';
+  const c = getContributeResolvedState(data);
+  const gAvail = computeBucketAvailableForContribute(data, 'gemini');
+  const tAvail = computeBucketAvailableForContribute(data, 'thirdParty');
+  const contributions = Array.isArray(data?.contributions) ? data.contributions : [];
+  const sliderMax = c.maxPct > 0 ? c.maxPct : 1;
+  const sliderVal = c.requestedCenti > 0 ? Math.min(sliderMax, c.amountPct) : 0;
+
+  return `
+    <div class="fqg-card fqg-contrib-card">
+      <div class="fqg-card-head">
+        <div>
+          <h3 class="fqg-card-title">🤝 贡献或赠予剩余额度</h3>
+          <div class="fqg-muted">将本周期剩余周额度投入「共享自由额度池」全员共用，或直接赠予指定家庭成员（精确到 0.01%，下周期自动重置）。</div>
+        </div>
+        ${collapsible ? `<button class="fqg-btn small" data-action="toggle-contribute" ${uiState.busy ? 'disabled' : ''}>收起</button>` : ''}
+      </div>
+
+      <div class="fqg-form-grid">
+        <div class="fqg-field">
+          <label>选择额度桶</label>
+          <select id="contrib-bucket" class="fqg-select">
+            <option value="gemini" ${c.bucket === 'gemini' ? 'selected' : ''}>Gemini 周额度（可转出 ${fmtPct(gAvail)}）</option>
+            <option value="thirdParty" ${c.bucket === 'thirdParty' ? 'selected' : ''}>Claude / GPT 3P（可转出 ${fmtPct(tAvail)}）</option>
+          </select>
+        </div>
+
+        <div class="fqg-field">
+          <label>转出去向</label>
+          <div class="fqg-seg-group">
+            <button type="button" class="fqg-seg-btn ${c.targetType === 'free_pool' ? 'active' : ''}" data-action="contrib-target-type" data-type="free_pool" ${uiState.busy ? 'disabled' : ''}>🎉 共享自由池</button>
+            <button type="button" class="fqg-seg-btn ${c.targetType === 'member' ? 'active' : ''}" data-action="contrib-target-type" data-type="member" ${uiState.busy ? 'disabled' : ''}>🎁 赠予给个人</button>
+          </div>
+        </div>
+
+        ${c.targetType === 'member' ? `
+          <div class="fqg-field" style="grid-column: 1 / -1;">
+            <label>赠予给谁</label>
+            ${c.eligiblePeers.length === 0 ? `
+              <div class="fqg-muted" style="color:var(--fg-warning);padding:6px 0;">暂无可接收赠予的其他活跃成员</div>
+            ` : `
+              <select id="contrib-target" class="fqg-select">
+                ${c.eligiblePeers.map((peer) => {
+                  const lim = peer.effectiveLimits?.[c.bucket];
+                  const rem = peer.remainingPersonalPct?.[c.bucket];
+                  const capDesc = lim === null || lim === undefined
+                    ? '不限额'
+                    : `上限 ${fmtPct(lim)} · 剩余 ${rem !== null && rem !== undefined ? fmtPct(rem) : '—'}`;
+                  const selected = c.targetPeer && peer.memberId === c.targetPeer.memberId;
+                  return `<option value="${esc(peer.memberId)}" ${selected ? 'selected' : ''}>${esc(peer.displayName)}${peer.role === 'master' ? '（母号）' : ''} — ${esc(capDesc)}</option>`;
+                }).join('')}
+              </select>
+            `}
+          </div>
+        ` : ''}
+      </div>
+
+      <div class="fqg-field" style="margin-bottom:8px;">
+        <div class="fqg-split">
+          <label>调节转出额度比例（当前可转出上限：<strong>${fmtPct(c.maxPct)}</strong>）</label>
+          <div class="fqg-actions" style="gap:4px;">
+            <button type="button" class="fqg-btn small" data-action="contrib-pct" data-ratio="0.25" ${uiState.busy || c.maxPct <= 0 ? 'disabled' : ''}>25%</button>
+            <button type="button" class="fqg-btn small" data-action="contrib-pct" data-ratio="0.5" ${uiState.busy || c.maxPct <= 0 ? 'disabled' : ''}>50%</button>
+            <button type="button" class="fqg-btn small" data-action="contrib-pct" data-ratio="0.75" ${uiState.busy || c.maxPct <= 0 ? 'disabled' : ''}>75%</button>
+            <button type="button" class="fqg-btn small" data-action="contrib-pct" data-ratio="1" ${uiState.busy || c.maxPct <= 0 ? 'disabled' : ''}>全部</button>
+          </div>
+        </div>
+        <div class="fqg-range-row">
+          <input id="contrib-range" type="range" class="fqg-range" min="0" max="${sliderMax}" step="0.1" value="${sliderVal}" ${c.maxPct <= 0 || !c.canDonorContribute ? 'disabled' : ''} />
+          <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
+            <input id="contrib-amount" type="number" class="fqg-input" style="width:92px;" min="0.01" max="${c.maxPct || 100}" step="0.01" value="${esc(uiState.contribute.amountInput)}" placeholder="0.00" ${c.maxPct <= 0 || !c.canDonorContribute ? 'disabled' : ''} />
+            <span class="fqg-muted">%</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="fqg-field" style="margin-bottom:8px;">
+        <label>留言备注（可选）</label>
+        <input id="contrib-note" class="fqg-input" maxlength="120" value="${esc(uiState.contribute.note)}" placeholder="例如：本周不用了，给有需要的成员使用" />
+      </div>
+
+      <div id="contrib-preview" class="fqg-arb-preview">${buildContribPreviewHtml(c)}</div>
+
+      <div class="fqg-actions" style="justify-content:flex-end;">
+        <button id="contrib-submit" class="fqg-btn primary" data-action="submit-contribute" ${uiState.busy || c.errorMsg ? 'disabled' : ''}>
+          ${uiState.busy ? '提交中...' : (c.targetType === 'free_pool' ? '确认贡献至自由池' : '确认赠予给该成员')}
+        </button>
+      </div>
+
+      ${contributions.length > 0 ? `
+        <div class="fqg-contrib-history">
+          <div class="fqg-muted" style="margin-bottom:5px;font-weight:600;">近期贡献与赠予记录</div>
+          <div class="fqg-list">
+            ${contributions.slice(0, 5).map((item) => `
+              <div class="fqg-list-item" style="padding:6px 9px;font-size:11.5px;">
+                <div class="fqg-split">
+                  <span>
+                    <strong>${esc(item.fromDisplayName)}</strong>
+                    ${item.targetType === 'free_pool' ? '贡献至 <strong>共享自由池</strong>' : `赠予给 <strong>${esc(item.toDisplayName)}</strong>`}
+                    · <span class="fqg-contrib-tag">${item.bucket === 'thirdParty' ? '3P' : 'Gemini'} ${Number(item.amountPct || 0).toFixed(2).replace(/\.?0+$/, '')}%</span>
+                  </span>
+                  <span class="fqg-muted">${esc(fmtTime(item.timestamp))}</span>
+                </div>
+                ${item.note ? `<div class="fqg-muted" style="margin-top:2px;">备注：${esc(item.note)}</div>` : ''}
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      ` : ''}
+    </div>
+  `;
+}
+
 function renderResetFreePoolSection(data) {
   const policy = data?.policy || {};
   const rel = policy.resetReleasePolicy || {
@@ -619,23 +915,36 @@ function renderResetFreePoolSection(data) {
     `);
   }
 
-  if (policy.mode !== 'individual' && rel.freePoolEnabled !== false && entries.length > 0) {
-    const anyActive = entries.some((x) => x.b?.freePool?.active);
+  const anyContribActive = entries.some((x) => x.b?.freePool?.contributedActive);
+  if (policy.mode !== 'individual' && (rel.freePoolEnabled !== false || anyContribActive) && entries.length > 0) {
+    const anyResetActive = entries.some((x) => x.b?.freePool?.resetWindowActive);
+    const anyActive = anyResetActive || anyContribActive;
     const hours = rel.freePoolHoursBeforeReset ?? 4;
     const includeFloor = rel.freePoolIncludeReserveFloor !== false;
+    const headerBadge = anyResetActive
+      ? '已开放 · 全员不限个人周阈值'
+      : (anyContribActive ? '成员贡献已开放 · 超额可用' : `重置前 ${hours}h 自动开放`);
+    const headerRight = anyResetActive
+      ? (includeFloor ? '含预留底线全部释放' : '保留母号预留底线')
+      : (anyContribActive ? '不突破母号预留底线' : '可由成员随时贡献剩余额度');
     parts.push(`
       <div class="fqg-card fqg-freepool-card ${anyActive ? 'active' : 'standby'}">
         <div class="fqg-card-head">
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
             <h3 class="fqg-card-title">${anyActive ? '🎉 共享自由额度池' : '共享自由额度池'}</h3>
-            <span class="fqg-badge ${anyActive ? 'ok' : 'info'}">${anyActive ? '已开放 · 全员不限个人周阈值' : `重置前 ${hours}h 自动开放`}</span>
+            <span class="fqg-badge ${anyActive ? 'ok' : 'info'}">${esc(headerBadge)}</span>
           </div>
-          <span class="fqg-muted">${includeFloor ? '含预留底线全部释放' : '保留母号预留底线'}</span>
+          <div class="fqg-actions" style="gap:6px;">
+            <span class="fqg-muted">${esc(headerRight)}</span>
+            ${data?.config?.role === 'master' && policy.mode === 'shared_pool' ? `
+              <button class="fqg-btn small" data-action="toggle-contribute" ${uiState.busy ? 'disabled' : ''}>${uiState.contribute.open ? '收起贡献' : '贡献/赠予额度'}</button>
+            ` : ''}
+          </div>
         </div>
         <div class="fqg-freepool-grid">
           ${entries.map(({ label, b }) => {
             const fp = b.freePool || {};
-            if (fp.active) {
+            if (fp.resetWindowActive) {
               const rem = typeof fp.remainingPct === 'number' ? fp.remainingPct : b.remainingPct;
               const alloc = typeof fp.allocatedPct === 'number' && fp.allocatedPct > 0 ? fp.allocatedPct : rem;
               const ringPct = alloc && alloc > 0 && rem !== null ? Math.min(100, (rem / alloc) * 100) : (rem ?? 0);
@@ -652,12 +961,42 @@ function renderResetFreePoolSection(data) {
                   <div class="fqg-ring-card-info">
                     <div class="fqg-split" style="margin-bottom:4px;">
                       <strong>${esc(label)}</strong>
-                      <span class="fqg-badge ok">开放中</span>
+                      <span class="fqg-badge ok">${fp.contributedActive ? '窗口+贡献' : '开放中'}</span>
                     </div>
                     <div class="fqg-kv-list">
                       <div class="fqg-kv-row"><span class="fqg-muted">已分配</span><strong>${fmtPct(alloc)}</strong></div>
                       <div class="fqg-kv-row"><span class="fqg-muted">自由池已用</span><span>${fmtPct(fp.usedPct || 0)}</span></div>
+                      ${Number(fp.contributedTotalPct || 0) > 0 ? `<div class="fqg-kv-row"><span class="fqg-muted">成员贡献</span><span>${fmtPct(fp.contributedRemainingPct || 0)} / ${fmtPct(fp.contributedTotalPct)}</span></div>` : ''}
                       <div class="fqg-kv-row"><span class="fqg-muted">重置</span><span>${esc(fmtCountdown(b.cycleResetTime))}</span></div>
+                    </div>
+                  </div>
+                </div>
+              `;
+            }
+            if (fp.contributedActive) {
+              const cTotal = Number(fp.contributedTotalPct || 0);
+              const cUsed = Number(fp.contributedUsedPct || 0);
+              const cRem = Number(fp.contributedRemainingPct || 0);
+              const ringPct = cTotal > 0 ? Math.min(100, (cRem / cTotal) * 100) : 0;
+              return `
+                <div class="fqg-freepool-item">
+                  ${renderRingGauge({
+                    pct: ringPct,
+                    size: 80,
+                    stroke: 7,
+                    tone: 'freepool',
+                    centerMain: fmtPct(cRem),
+                    centerSub: '贡献剩余',
+                  })}
+                  <div class="fqg-ring-card-info">
+                    <div class="fqg-split" style="margin-bottom:4px;">
+                      <strong>${esc(label)}</strong>
+                      <span class="fqg-badge ok">成员贡献池</span>
+                    </div>
+                    <div class="fqg-kv-list">
+                      <div class="fqg-kv-row"><span class="fqg-muted">贡献总额</span><strong>${fmtPct(cTotal)}</strong></div>
+                      <div class="fqg-kv-row"><span class="fqg-muted">已消耗</span><span>${fmtPct(cUsed)}</span></div>
+                      <div class="fqg-kv-row"><span class="fqg-muted">周重置</span><span>${esc(fmtCountdown(b.cycleResetTime))}</span></div>
                     </div>
                   </div>
                 </div>
@@ -697,20 +1036,67 @@ function renderResetFreePoolSection(data) {
   return parts.join('');
 }
 
-function renderUpdateBanner(data) {
-  const meta = data?.updateMeta;
-  if (!meta?.hasUpdate) return '';
-  const sha = meta.remoteSha ? ` · ${meta.remoteSha}` : '';
-  const msg = meta.commitMessage ? `<div class="fqg-muted" style="margin-top:4px;">更新内容：${esc(meta.commitMessage)}</div>` : '';
+function renderForceUpdateGate(data) {
+  const enf = data?.updateEnforcement || {};
+  const minVer = enf.minRequiredVersion || data?.policy?.updatePolicy?.minRequiredVersion || '1.3.2';
+  const curVer = data?.pluginVersion || enf.currentVersion || '1.3.2';
+  const note = enf.updateMessage || data?.policy?.updatePolicy?.updateMessage || '';
+  const pushedAt = enf.pushedAt || data?.policy?.updatePolicy?.pushedAt || null;
   return `
-    <div class="fqg-banner info">
-      <div class="fqg-split">
-        <strong>发现新版本 ${esc(fmtVersion(meta.remoteVersion))}（当前 ${esc(fmtVersion(data.pluginVersion || meta.localVersion))}${esc(sha)}）</strong>
-        <button class="fqg-btn small primary" data-action="apply-update" ${uiState.busy ? 'disabled' : ''}>${uiState.busy ? '更新中...' : '一键热更新'}</button>
+    <div class="fqg-card fqg-force-gate">
+      <div class="fqg-card-head">
+        <div>
+          <h2 class="fqg-card-title" style="font-size:15px;color:var(--fg-danger);">⛔ 需要强制热更新后继续使用</h2>
+          <p class="fqg-muted" style="margin:4px 0 0;">母号已推送必更版本，当前客户端版本低于最低要求，对话额度调用已暂停。</p>
+        </div>
+        <span class="fqg-badge danger">UPDATE_REQUIRED</span>
       </div>
-      ${msg}
+      <div class="fqg-kv-list" style="margin:10px 0 12px;padding:10px 12px;background:var(--bg-1);border:1px solid var(--bd-1);border-radius:8px;">
+        <div class="fqg-kv-row"><span class="fqg-muted">当前本地版本</span><strong>${esc(fmtVersion(curVer))}</strong></div>
+        <div class="fqg-kv-row"><span class="fqg-muted">要求最低版本</span><strong style="color:var(--fg-danger);">${esc(fmtVersion(minVer))}</strong></div>
+        ${pushedAt ? `<div class="fqg-kv-row"><span class="fqg-muted">推送时间</span><span>${esc(fmtTime(pushedAt))}</span></div>` : ''}
+        ${note ? `<div class="fqg-kv-row"><span class="fqg-muted">更新说明</span><span>${esc(note)}</span></div>` : ''}
+      </div>
+      <div class="fqg-actions">
+        <button class="fqg-btn primary" data-action="apply-force-update" ${uiState.busy ? 'disabled' : ''}>
+          ${uiState.busy ? '正在强制热更新...' : `立即强制热更新至 ${fmtVersion(minVer)}`}
+        </button>
+        <button class="fqg-btn small" data-action="check-update" ${uiState.busy ? 'disabled' : ''}>检查更新</button>
+        <button class="fqg-btn small" data-action="sync-now" ${uiState.busy ? 'disabled' : ''}>刷新状态</button>
+      </div>
+      <div class="fqg-muted" style="margin-top:8px;">更新不会清除您的成员凭证与历史数据，完成后将自动同步解锁。</div>
     </div>
   `;
+}
+
+function renderUpdateBanner(data) {
+  const meta = data?.updateMeta;
+  const enf = data?.updateEnforcement || {};
+  const parts = [];
+  if (enf.forceUpdate && enf.minRequiredVersion && data?.config?.role === 'master' && data?.pluginVersion && data.pluginVersion < enf.minRequiredVersion) {
+    parts.push(`
+      <div class="fqg-banner danger">
+        <div class="fqg-split">
+          <strong>当前母号版本 ${esc(fmtVersion(data.pluginVersion))} 低于已推送的最低版本 ${esc(fmtVersion(enf.minRequiredVersion))}</strong>
+          <button class="fqg-btn small primary" data-action="apply-force-update" ${uiState.busy ? 'disabled' : ''}>${uiState.busy ? '更新中...' : '立即热更新'}</button>
+        </div>
+      </div>
+    `);
+  }
+  if (meta?.hasUpdate) {
+    const sha = meta.remoteSha ? ` · ${meta.remoteSha}` : '';
+    const msg = meta.commitMessage ? `<div class="fqg-muted" style="margin-top:4px;">更新内容：${esc(meta.commitMessage)}</div>` : '';
+    parts.push(`
+      <div class="fqg-banner info">
+        <div class="fqg-split">
+          <strong>发现新版本 ${esc(fmtVersion(meta.remoteVersion))}（当前 ${esc(fmtVersion(data.pluginVersion || meta.localVersion))}${esc(sha)}）</strong>
+          <button class="fqg-btn small primary" data-action="apply-update" ${uiState.busy ? 'disabled' : ''}>${uiState.busy ? '更新中...' : '一键热更新'}</button>
+        </div>
+        ${msg}
+      </div>
+    `);
+  }
+  return parts.join('');
 }
 
 function renderSetupView() {
@@ -725,7 +1111,7 @@ function renderSetupView() {
         </div>
       </div>
       <div class="fqg-actions">
-        <span class="fqg-badge">${esc(fmtVersion(uiState.data?.pluginVersion || '1.3.1'))}</span>
+        <span class="fqg-badge">${esc(fmtVersion(uiState.data?.pluginVersion || '1.3.2'))}</span>
         <button class="fqg-btn small" data-action="check-update" ${uiState.busy ? 'disabled' : ''}>检查更新</button>
         <span class="fqg-badge warn">未配置</span>
       </div>
@@ -822,10 +1208,14 @@ npx wrangler deploy</pre>
 function renderMemberRow(m, policy, masterVersion) {
   const g = m.usage?.gemini || {};
   const t = m.usage?.thirdParty || {};
-  const gLim = m.limits?.gemini;
-  const tLim = m.limits?.thirdParty;
-  const gRatio = typeof gLim === 'number' && gLim > 0 ? Math.min(100, (g.usedPct / gLim) * 100) : Math.min(100, g.usedPct || 0);
-  const tRatio = typeof tLim === 'number' && tLim > 0 ? Math.min(100, (t.usedPct / tLim) * 100) : Math.min(100, t.usedPct || 0);
+  const gBaseLim = m.limits?.gemini;
+  const tBaseLim = m.limits?.thirdParty;
+  const gLim = m.effectiveLimits && m.effectiveLimits.gemini !== undefined ? m.effectiveLimits.gemini : gBaseLim;
+  const tLim = m.effectiveLimits && m.effectiveLimits.thirdParty !== undefined ? m.effectiveLimits.thirdParty : tBaseLim;
+  const gUsedDisplay = typeof g.personalUsedPct === 'number' ? g.personalUsedPct : (g.usedPct || 0);
+  const tUsedDisplay = typeof t.personalUsedPct === 'number' ? t.personalUsedPct : (t.usedPct || 0);
+  const gRatio = typeof gLim === 'number' && gLim > 0 ? Math.min(100, (gUsedDisplay / gLim) * 100) : Math.min(100, gUsedDisplay);
+  const tRatio = typeof tLim === 'number' && tLim > 0 ? Math.min(100, (tUsedDisplay / tLim) * 100) : Math.min(100, tUsedDisplay);
   const online = onlineStatus(m.lastSeenAt);
   const isEditing = uiState.editingMemberId === m.memberId;
   const removeKey = `remove:${m.memberId}`;
@@ -833,6 +1223,14 @@ function renderMemberRow(m, policy, masterVersion) {
 
   const gTokens = (g.tokens?.input || 0) + (g.tokens?.output || 0);
   const tTokens = (t.tokens?.input || 0) + (t.tokens?.output || 0);
+  const makeFlowTags = (u) => {
+    const tags = [];
+    if ((u.giftedInPct || 0) > 0) tags.push(`<span class="fqg-contrib-tag in">受赠 +${Number(u.giftedInPct).toFixed(2).replace(/\.?0+$/, '')}%</span>`);
+    if ((u.giftedOutPct || 0) > 0) tags.push(`<span class="fqg-contrib-tag out">赠出 -${Number(u.giftedOutPct).toFixed(2).replace(/\.?0+$/, '')}%</span>`);
+    if ((u.contributedToFreePoolPct || 0) > 0) tags.push(`<span class="fqg-contrib-tag out">贡献 -${Number(u.contributedToFreePoolPct).toFixed(2).replace(/\.?0+$/, '')}%</span>`);
+    if ((u.freePoolUsedPct || 0) > 0) tags.push(`<span class="fqg-contrib-tag in">自由池已用 ${fmtPct(u.freePoolUsedPct)}</span>`);
+    return tags.join(' ');
+  };
 
   return `
     <div class="fqg-member-card">
@@ -841,6 +1239,7 @@ function renderMemberRow(m, policy, masterVersion) {
           <span>${esc(m.displayName)}</span>
           ${m.role === 'master' ? '<span class="fqg-badge info">母号</span>' : '<span class="fqg-badge">成员</span>'}
           ${m.clientVersion ? `<span class="fqg-badge ${masterVersion && m.clientVersion !== masterVersion ? 'warn' : ''}" title="${masterVersion && m.clientVersion !== masterVersion ? '成员插件版本与母号不一致，建议升级最新成员包' : '插件版本'}">${esc(fmtVersion(m.clientVersion))}</span>` : ''}
+          ${m.updateRequired ? `<span class="fqg-badge danger">需强制更新 ${m.minRequiredVersion ? esc(fmtVersion(m.minRequiredVersion)) : ''}</span>` : ''}
           ${m.paused ? '<span class="fqg-badge danger">已暂停</span>' : ''}
           ${(m.blockedBuckets || []).length > 0 && !m.paused ? `<span class="fqg-badge danger">已拦截(${m.blockedBuckets.map((x) => x === 'gemini' ? 'Gemini' : '3P').join('/')})</span>` : ''}
           <span class="fqg-badge ${online.cls}"><span class="fqg-dot"></span>${esc(online.label)}</span>
@@ -868,7 +1267,7 @@ function renderMemberRow(m, policy, masterVersion) {
             size: 46,
             stroke: 5,
             tone: usageRingTone(gRatio, g.blocked, Boolean(g.freePoolActive)),
-            centerMain: fmtShortPct(g.usedPct || 0),
+            centerMain: fmtShortPct(gUsedDisplay),
           })}
           <div class="fqg-member-metric-info">
             <div class="fqg-row-meta">
@@ -876,7 +1275,7 @@ function renderMemberRow(m, policy, masterVersion) {
               <span class="fqg-muted">${fmtTokens(gTokens)} tok</span>
             </div>
             <div style="font-size:12px;">
-              <strong>${fmtPct(g.usedPct || 0)}</strong> / ${fmtLimit(gLim)}${(g.arbitratedUsedPct || 0) > 0 ? ` <span class="fqg-arb-tag" title="其中包含管理员手动仲裁平摊的未归因额度">含仲裁 ${fmtPct(g.arbitratedUsedPct)}</span>` : ''}
+              <strong>${fmtPct(gUsedDisplay)}</strong> / ${fmtLimit(gLim)}${gLim !== gBaseLim && gBaseLim !== null ? ` <span class="fqg-muted">(基础 ${fmtLimit(gBaseLim)})</span>` : ''}${(g.arbitratedUsedPct || 0) > 0 ? ` <span class="fqg-arb-tag" title="其中包含管理员手动仲裁平摊的未归因额度">含仲裁 ${fmtPct(g.arbitratedUsedPct)}</span>` : ''} ${makeFlowTags(g)}
             </div>
           </div>
         </div>
@@ -886,7 +1285,7 @@ function renderMemberRow(m, policy, masterVersion) {
             size: 46,
             stroke: 5,
             tone: usageRingTone(tRatio, t.blocked, Boolean(t.freePoolActive)),
-            centerMain: fmtShortPct(t.usedPct || 0),
+            centerMain: fmtShortPct(tUsedDisplay),
           })}
           <div class="fqg-member-metric-info">
             <div class="fqg-row-meta">
@@ -894,7 +1293,7 @@ function renderMemberRow(m, policy, masterVersion) {
               <span class="fqg-muted">${fmtTokens(tTokens)} tok</span>
             </div>
             <div style="font-size:12px;">
-              <strong>${fmtPct(t.usedPct || 0)}</strong> / ${fmtLimit(tLim)}${(t.arbitratedUsedPct || 0) > 0 ? ` <span class="fqg-arb-tag" title="其中包含管理员手动仲裁平摊的未归因额度">含仲裁 ${fmtPct(t.arbitratedUsedPct)}</span>` : ''}
+              <strong>${fmtPct(tUsedDisplay)}</strong> / ${fmtLimit(tLim)}${tLim !== tBaseLim && tBaseLim !== null ? ` <span class="fqg-muted">(基础 ${fmtLimit(tBaseLim)})</span>` : ''}${(t.arbitratedUsedPct || 0) > 0 ? ` <span class="fqg-arb-tag" title="其中包含管理员手动仲裁平摊的未归因额度">含仲裁 ${fmtPct(t.arbitratedUsedPct)}</span>` : ''} ${makeFlowTags(t)}
             </div>
           </div>
         </div>
@@ -909,12 +1308,12 @@ function renderMemberRow(m, policy, masterVersion) {
             <input id="em-name-${esc(m.memberId)}" class="fqg-input" value="${esc(m.displayName)}" />
           </div>
           <div class="fqg-field" style="width:130px;">
-            <label>Gemini 上限 % (留空不限)</label>
-            <input id="em-g-${esc(m.memberId)}" type="number" min="0" max="100" step="0.5" class="fqg-input" value="${gLim ?? ''}" placeholder="不限" />
+            <label>Gemini 基础上限 % (留空不限)</label>
+            <input id="em-g-${esc(m.memberId)}" type="number" min="0" max="100" step="0.5" class="fqg-input" value="${gBaseLim ?? ''}" placeholder="不限" />
           </div>
           <div class="fqg-field" style="width:140px;">
-            <label>Claude/GPT 上限 % (0=禁止)</label>
-            <input id="em-t-${esc(m.memberId)}" type="number" min="0" max="100" step="0.5" class="fqg-input" value="${tLim ?? ''}" placeholder="不限" />
+            <label>Claude/GPT 基础上限 % (0=禁止)</label>
+            <input id="em-t-${esc(m.memberId)}" type="number" min="0" max="100" step="0.5" class="fqg-input" value="${tBaseLim ?? ''}" placeholder="不限" />
           </div>
           <button class="fqg-btn primary small" data-action="save-member" data-id="${esc(m.memberId)}" ${uiState.busy ? 'disabled' : ''}>保存</button>
         </div>
@@ -1003,11 +1402,53 @@ function renderMasterPolicy(data) {
     freePoolIncludeReserveFloor: true,
     freePoolAllowZeroCapMembers: true,
   };
+  const up = p.updatePolicy || {};
+  if (!uiState.pushUpdate.initialized) {
+    uiState.pushUpdate.minVersion = up.minRequiredVersion || data.pluginVersion || '1.3.2';
+    uiState.pushUpdate.forceUpdate = up.forceUpdate !== undefined ? Boolean(up.forceUpdate) : true;
+    uiState.pushUpdate.message = up.updateMessage || '';
+    uiState.pushUpdate.initialized = true;
+  }
   const events = data.events || [];
   const anomalies = data.anomalies || [];
   const history = data.history || [];
 
   return `
+    <div class="fqg-card fqg-update-push-card" style="margin-bottom:12px;">
+      <div class="fqg-card-head">
+        <div>
+          <h3 class="fqg-card-title">热更新推送与强制更新设置</h3>
+          <div class="fqg-muted">开启强制更新后，低于最低版本的子成员将被拦截（含 v1.3.1 旧版），在面板完成一键热更新后自动解锁。</div>
+        </div>
+        <span class="fqg-badge ${up.forceUpdate ? 'danger' : 'ok'}">${up.forceUpdate ? `强制 >= ${esc(fmtVersion(up.minRequiredVersion))}` : '未开启强制'}</span>
+      </div>
+      <div class="fqg-form-grid">
+        <div class="fqg-field">
+          <label>最低要求版本号</label>
+          <div style="display:flex;gap:6px;">
+            <input id="up-min-version" class="fqg-input" value="${esc(uiState.pushUpdate.minVersion)}" placeholder="例如 1.3.2" />
+            <button type="button" class="fqg-btn small" data-action="up-fill-current" style="white-space:nowrap;">当前版本</button>
+          </div>
+        </div>
+        <div class="fqg-field">
+          <label>更新说明（向成员展示）</label>
+          <input id="up-message" class="fqg-input" maxlength="200" value="${esc(uiState.pushUpdate.message)}" placeholder="例如：新增贡献剩余额度与定向赠予功能" />
+        </div>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;">
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:var(--fg-2);">
+          <input id="up-force-toggle" type="checkbox" ${uiState.pushUpdate.forceUpdate ? 'checked' : ''} />
+          强制更新后使用（拦截低版本子成员）
+        </label>
+        <div class="fqg-actions">
+          <button class="fqg-btn small" data-action="push-latest-remote" ${uiState.busy ? 'disabled' : ''}>拉取远端最新版并推送</button>
+          ${up.forceUpdate ? `<button class="fqg-btn small" data-action="clear-force-update" ${uiState.busy ? 'disabled' : ''}>关闭强制更新</button>` : ''}
+          <button class="fqg-btn primary small" data-action="push-force-update" ${uiState.busy ? 'disabled' : ''}>推送热更新（强制更新后使用）</button>
+        </div>
+      </div>
+      ${up.pushedAt ? `<div class="fqg-muted" style="margin-top:6px;">上次推送：${esc(fmtTime(up.pushedAt))} · 操作人：${esc(up.pushedBy || '母号')}</div>` : ''}
+    </div>
+
     <div class="fqg-card" style="margin-bottom:12px;">
       <h3 class="fqg-card-title" style="margin-bottom:8px;">全局管控策略</h3>
       <div class="fqg-form-grid">
@@ -1140,6 +1581,7 @@ function renderMasterView(data) {
   const recentAnom = anomalies.find((a) => !a.resolvedAt);
   const canArbRecent = recentAnom && recentAnom.type === 'unattributed_drop' && p.mode === 'shared_pool' && Number(pool[recentAnom.bucket]?.unattributedUsedPct || 0) > 0;
   const offlineAlertMembers = members.filter((m) => m.role !== 'master' && m.lastSeenAt && (Date.now() - Date.parse(m.lastSeenAt)) > 15 * 60000);
+  const outdatedMembers = members.filter((m) => m.role !== 'master' && m.updateRequired);
   const anyFreeActive = Boolean(pool.gemini?.freePool?.active || pool.thirdParty?.freePool?.active);
   const disconnectKey = 'disconnect';
 
@@ -1153,8 +1595,9 @@ function renderMasterView(data) {
         </div>
       </div>
       <div class="fqg-actions">
-        <span class="fqg-badge">${esc(fmtVersion(data.pluginVersion || '1.3.1'))}</span>
+        <span class="fqg-badge">${esc(fmtVersion(data.pluginVersion || '1.3.2'))}</span>
         <button class="fqg-btn small" data-action="check-update" ${uiState.busy ? 'disabled' : ''}>检查更新</button>
+        ${p.mode === 'shared_pool' ? `<button class="fqg-btn small" data-action="toggle-contribute" ${uiState.busy ? 'disabled' : ''}>${uiState.contribute.open ? '收起贡献' : '贡献/赠予额度'}</button>` : ''}
         <span class="fqg-badge info">母号管理</span>
         <span class="fqg-badge">${p.mode === 'individual' ? '独立额度' : '共享周额度池'}</span>
         <button class="fqg-btn small primary" data-action="sync-now" ${uiState.busy ? 'disabled' : ''}>${uiState.busy ? '同步中...' : '立即同步'}</button>
@@ -1165,6 +1608,7 @@ function renderMasterView(data) {
     ${renderUpdateBanner(data)}
     ${uiState.error ? `<div class="fqg-banner danger">${esc(uiState.error)}</div>` : ''}
     ${data.syncMeta?.lastSyncError ? `<div class="fqg-banner">同步警告：${esc(data.syncMeta.lastSyncError)}</div>` : ''}
+    ${outdatedMembers.length > 0 ? `<div class="fqg-banner danger">有 ${outdatedMembers.length} 位成员版本低于强制要求，已被拦截待热更新：${outdatedMembers.map((m) => `${esc(m.displayName)}(${esc(fmtVersion(m.clientVersion || '未知'))})`).join('、')}</div>` : ''}
     ${recentAnom ? `
       <div class="fqg-banner">
         <div class="fqg-split">
@@ -1185,6 +1629,8 @@ function renderMasterView(data) {
     ${renderMasterFiveHourSection(data)}
 
     ${!anyFreeActive ? renderResetFreePoolSection(data) : ''}
+
+    ${p.mode === 'shared_pool' && uiState.contribute.open ? renderContributePanel(data, { collapsible: true }) : ''}
 
     ${p.mode === 'shared_pool' && uiState.arbitrate.open ? renderArbitrationPanel(data) : ''}
 
@@ -1209,26 +1655,50 @@ function renderMemberView(data) {
   const pool = data.poolState || {};
   const self = data.memberState || {};
   const decision = data.decision || { allowed: true };
+  const enf = data.updateEnforcement || {};
   const g = self.usage?.gemini || {};
   const t = self.usage?.thirdParty || {};
-  const gLim = self.limits?.gemini;
-  const tLim = self.limits?.thirdParty;
-  const gRatio = typeof gLim === 'number' && gLim > 0 ? Math.min(100, (g.usedPct / gLim) * 100) : Math.min(100, g.usedPct || 0);
-  const tRatio = typeof tLim === 'number' && tLim > 0 ? Math.min(100, (t.usedPct / tLim) * 100) : Math.min(100, t.usedPct || 0);
+  const gBaseLim = self.limits?.gemini;
+  const tBaseLim = self.limits?.thirdParty;
+  const gLim = self.effectiveLimits && self.effectiveLimits.gemini !== undefined ? self.effectiveLimits.gemini : gBaseLim;
+  const tLim = self.effectiveLimits && self.effectiveLimits.thirdParty !== undefined ? self.effectiveLimits.thirdParty : tBaseLim;
+  const gUsedDisplay = typeof g.personalUsedPct === 'number' ? g.personalUsedPct : (g.usedPct || 0);
+  const tUsedDisplay = typeof t.personalUsedPct === 'number' ? t.personalUsedPct : (t.usedPct || 0);
+  const gRemDisplay = typeof g.remainingPersonalPct === 'number'
+    ? g.remainingPersonalPct
+    : (typeof gLim === 'number' ? Math.max(0, gLim - gUsedDisplay) : null);
+  const tRemDisplay = typeof t.remainingPersonalPct === 'number'
+    ? t.remainingPersonalPct
+    : (typeof tLim === 'number' ? Math.max(0, tLim - tUsedDisplay) : null);
+  const gRatio = typeof gLim === 'number' && gLim > 0 ? Math.min(100, (gUsedDisplay / gLim) * 100) : Math.min(100, gUsedDisplay);
+  const tRatio = typeof tLim === 'number' && tLim > 0 ? Math.min(100, (tUsedDisplay / tLim) * 100) : Math.min(100, tUsedDisplay);
 
   const gFree = Boolean(pool.gemini?.freePool?.active);
   const tFree = Boolean(pool.thirdParty?.freePool?.active);
   const anyFree = gFree || tFree;
 
+  const makeMemberTags = (u, baseLim, effLim) => {
+    const tags = [];
+    if (baseLim !== null && baseLim !== undefined && effLim !== baseLim) {
+      tags.push(`<span class="fqg-muted">基础 ${fmtLimit(baseLim)}</span>`);
+    }
+    if ((u.giftedInPct || 0) > 0) tags.push(`<span class="fqg-contrib-tag in">受赠 +${Number(u.giftedInPct).toFixed(2).replace(/\.?0+$/, '')}%</span>`);
+    if ((u.giftedOutPct || 0) > 0) tags.push(`<span class="fqg-contrib-tag out">赠出 -${Number(u.giftedOutPct).toFixed(2).replace(/\.?0+$/, '')}%</span>`);
+    if ((u.contributedToFreePoolPct || 0) > 0) tags.push(`<span class="fqg-contrib-tag out">已贡献 -${Number(u.contributedToFreePoolPct).toFixed(2).replace(/\.?0+$/, '')}%</span>`);
+    if ((u.freePoolUsedPct || 0) > 0) tags.push(`<span class="fqg-contrib-tag in">自由池已用 ${fmtPct(u.freePoolUsedPct)}</span>`);
+    return tags.length > 0 ? `<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:4px;">${tags.join('')}</div>` : '';
+  };
+
   let statusBadge = '<span class="fqg-badge ok">正常使用</span>';
-  if (!decision.allowed) statusBadge = '<span class="fqg-badge danger">已超额拦截</span>';
+  if (enf.required) statusBadge = '<span class="fqg-badge danger">需强制更新</span>';
+  else if (!decision.allowed) statusBadge = '<span class="fqg-badge danger">已超额拦截</span>';
   else if (self.paused) statusBadge = '<span class="fqg-badge danger">已暂停</span>';
   else if (decision.inOfflineGrace) statusBadge = `<span class="fqg-badge warn">离线宽限中 (${decision.graceRemainingMinutes ?? 0}分钟)</span>`;
   else if (anyFree) statusBadge = '<span class="fqg-badge ok">自由额度池开放中</span>';
 
   const disconnectKey = 'disconnect';
 
-  return `
+  const headerHtml = `
     <div class="fqg-header">
       <div class="fqg-brand">
         <div class="fqg-logo">FQ</div>
@@ -1238,14 +1708,21 @@ function renderMemberView(data) {
         </div>
       </div>
       <div class="fqg-actions">
-        <span class="fqg-badge">${esc(fmtVersion(data.pluginVersion || '1.3.1'))}</span>
+        <span class="fqg-badge">${esc(fmtVersion(data.pluginVersion || '1.3.2'))}</span>
         <button class="fqg-btn small" data-action="check-update" ${uiState.busy ? 'disabled' : ''}>检查更新</button>
         ${statusBadge}
         <button class="fqg-btn small primary" data-action="sync-now" ${uiState.busy ? 'disabled' : ''}>${uiState.busy ? '同步中...' : '立即同步'}</button>
         <button class="fqg-btn small danger" data-action="disconnect" ${uiState.busy ? 'disabled' : ''}>${uiState.confirmActionKey === disconnectKey ? '确认退出？' : '退出'}</button>
       </div>
     </div>
+  `;
 
+  if (enf.required) {
+    return `${headerHtml}${uiState.error ? `<div class="fqg-banner danger">${esc(uiState.error)}</div>` : ''}${renderForceUpdateGate(data)}`;
+  }
+
+  return `
+    ${headerHtml}
     ${renderUpdateBanner(data)}
     ${uiState.error ? `<div class="fqg-banner danger">${esc(uiState.error)}</div>` : ''}
     ${!decision.allowed ? `<div class="fqg-banner danger">${esc(decision.reason)}</div>` : ''}
@@ -1257,9 +1734,9 @@ function renderMemberView(data) {
         <div class="fqg-card-head">
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
             <h3 class="fqg-card-title">我的 Gemini 周额度</h3>
-            ${gFree ? '<span class="fqg-badge ok">自由池开放中</span>' : ''}
+            ${gFree ? `<span class="fqg-badge ok">${pool.gemini?.freePool?.resetWindowActive ? '自由池开放中' : '成员贡献池可用'}</span>` : ''}
           </div>
-          <span class="fqg-muted">上限：${fmtLimit(gLim)}</span>
+          <span class="fqg-muted">有效上限：${fmtLimit(gLim)}</span>
         </div>
         <div class="fqg-ring-card-body">
           ${renderRingGauge({
@@ -1267,17 +1744,19 @@ function renderMemberView(data) {
             size: 92,
             stroke: 8,
             tone: usageRingTone(gRatio, g.blocked, gFree),
-            centerMain: fmtPct(g.usedPct || 0),
-            centerSub: gFree ? '自由池中' : `上限 ${fmtLimit(gLim)}`,
+            centerMain: fmtPct(gUsedDisplay),
+            centerSub: gRemDisplay !== null ? `剩余 ${fmtShortPct(gRemDisplay)}` : (gFree ? '自由池中' : `上限 ${fmtLimit(gLim)}`),
           })}
           <div class="fqg-ring-card-info">
             <div class="fqg-kv-list">
+              <div class="fqg-kv-row"><span class="fqg-muted">剩余可用</span><strong>${gRemDisplay !== null ? fmtPct(gRemDisplay) : '不限'}</strong></div>
               <div class="fqg-kv-row"><span class="fqg-muted">周重置</span><span>${esc(fmtCountdown(pool.gemini?.cycleResetTime))}</span></div>
               <div class="fqg-kv-row"><span class="fqg-muted">共享池剩余</span><strong>${fmtPct(pool.gemini?.remainingPct)}</strong></div>
               <div class="fqg-kv-row"><span class="fqg-muted">预留底线</span><span>${fmtPct(pool.gemini?.reserveFloorPct)}</span></div>
               <div class="fqg-kv-row"><span class="fqg-muted">本周消耗</span><span>${fmtTokens((g.tokens?.input || 0) + (g.tokens?.output || 0))} · ${g.tokens?.turns || 0} 轮</span></div>
             </div>
             ${(g.arbitratedUsedPct || 0) > 0 ? `<div class="fqg-muted" style="margin-top:4px;">含仲裁平摊：${fmtPct(g.arbitratedUsedPct)}</div>` : ''}
+            ${makeMemberTags(g, gBaseLim, gLim)}
           </div>
         </div>
       </div>
@@ -1286,9 +1765,9 @@ function renderMemberView(data) {
         <div class="fqg-card-head">
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
             <h3 class="fqg-card-title">我的 Claude / GPT 3P 周额度</h3>
-            ${tFree ? '<span class="fqg-badge ok">自由池开放中</span>' : ''}
+            ${tFree ? `<span class="fqg-badge ok">${pool.thirdParty?.freePool?.resetWindowActive ? '自由池开放中' : '成员贡献池可用'}</span>` : ''}
           </div>
-          <span class="fqg-muted">上限：${fmtLimit(tLim)}</span>
+          <span class="fqg-muted">有效上限：${fmtLimit(tLim)}</span>
         </div>
         <div class="fqg-ring-card-body">
           ${renderRingGauge({
@@ -1296,21 +1775,25 @@ function renderMemberView(data) {
             size: 92,
             stroke: 8,
             tone: usageRingTone(tRatio, t.blocked, tFree),
-            centerMain: fmtPct(t.usedPct || 0),
-            centerSub: tFree ? '自由池中' : `上限 ${fmtLimit(tLim)}`,
+            centerMain: fmtPct(tUsedDisplay),
+            centerSub: tRemDisplay !== null ? `剩余 ${fmtShortPct(tRemDisplay)}` : (tFree ? '自由池中' : `上限 ${fmtLimit(tLim)}`),
           })}
           <div class="fqg-ring-card-info">
             <div class="fqg-kv-list">
+              <div class="fqg-kv-row"><span class="fqg-muted">剩余可用</span><strong>${tRemDisplay !== null ? fmtPct(tRemDisplay) : '不限'}</strong></div>
               <div class="fqg-kv-row"><span class="fqg-muted">周重置</span><span>${esc(fmtCountdown(pool.thirdParty?.cycleResetTime))}</span></div>
               <div class="fqg-kv-row"><span class="fqg-muted">共享池剩余</span><strong>${fmtPct(pool.thirdParty?.remainingPct)}</strong></div>
               <div class="fqg-kv-row"><span class="fqg-muted">预留底线</span><span>${fmtPct(pool.thirdParty?.reserveFloorPct)}</span></div>
               <div class="fqg-kv-row"><span class="fqg-muted">本周消耗</span><span>${fmtTokens((t.tokens?.input || 0) + (t.tokens?.output || 0))} · ${t.tokens?.turns || 0} 轮</span></div>
             </div>
             ${(t.arbitratedUsedPct || 0) > 0 ? `<div class="fqg-muted" style="margin-top:4px;">含仲裁平摊：${fmtPct(t.arbitratedUsedPct)}</div>` : ''}
+            ${makeMemberTags(t, tBaseLim, tLim)}
           </div>
         </div>
       </div>
     </div>
+
+    ${p.mode === 'shared_pool' ? renderContributePanel(data, { collapsible: false }) : ''}
 
     ${!anyFree ? renderResetFreePoolSection(data) : ''}
   `;
@@ -1467,6 +1950,85 @@ root.addEventListener('click', async (ev) => {
       const st = await callAppTool('quota_app_apply_update', { force: false });
       const res = st?.lastUpdateResult;
       showToast(res?.message || '热更新完成');
+    } else if (action === 'apply-force-update') {
+      const st = await callAppTool('quota_app_apply_update', { force: true });
+      const res = st?.lastUpdateResult;
+      showToast(res?.message || '强制热更新完成，正在解锁');
+    } else if (action === 'toggle-contribute') {
+      uiState.contribute.open = !uiState.contribute.open;
+      render();
+    } else if (action === 'contrib-target-type') {
+      uiState.contribute.targetType = btn.dataset.type === 'member' ? 'member' : 'free_pool';
+      render();
+    } else if (action === 'contrib-pct') {
+      const ratio = Number(btn.dataset.ratio || 0);
+      const c = getContributeResolvedState(uiState.data);
+      const val = Math.floor(c.maxCenti * ratio) / 100;
+      uiState.contribute.amountInput = val > 0 ? val.toFixed(2).replace(/\.?0+$/, '') : '';
+      render();
+    } else if (action === 'submit-contribute') {
+      const c = getContributeResolvedState(uiState.data);
+      if (c.errorMsg) {
+        showToast(c.errorMsg, true);
+        return;
+      }
+      const payload = {
+        bucket: c.bucket,
+        targetType: c.targetType,
+        amountPct: c.amountPct,
+        note: String(uiState.contribute.note || '').trim() || undefined,
+      };
+      if (c.targetType === 'member' && c.targetPeer) {
+        payload.targetMemberId = c.targetPeer.memberId;
+      }
+      const res = await callAppTool('quota_app_contribute_quota', payload);
+      const last = res?.lastContribution;
+      uiState.contribute.amountInput = '';
+      uiState.contribute.note = '';
+      showToast(
+        last?.targetType === 'free_pool'
+          ? `已向共享自由池贡献 ${Number(last.amountPct).toFixed(2).replace(/\.?0+$/, '')}%`
+          : `已赠予「${last?.toDisplayName || ''}」${Number(last?.amountPct || c.amountPct).toFixed(2).replace(/\.?0+$/, '')}%`
+      );
+      render();
+    } else if (action === 'up-fill-current') {
+      uiState.pushUpdate.minVersion = uiState.data?.pluginVersion || '1.3.2';
+      render();
+    } else if (action === 'push-force-update') {
+      const minRequiredVersion = document.getElementById('up-min-version')?.value.trim() || uiState.data?.pluginVersion || '1.3.2';
+      const forceUpdate = Boolean(document.getElementById('up-force-toggle')?.checked);
+      const updateMessage = document.getElementById('up-message')?.value.trim() || '';
+      uiState.pushUpdate = { minVersion: minRequiredVersion, forceUpdate, message: updateMessage, initialized: true };
+      const res = await callAppTool('quota_app_push_update', {
+        minRequiredVersion,
+        forceUpdate,
+        updateMessage,
+      });
+      const up = res?.lastUpdatePush;
+      showToast(up?.forceUpdate ? `已推送强制热更新 v${up.minRequiredVersion}` : '已更新推送策略');
+    } else if (action === 'push-latest-remote') {
+      const updateMessage = document.getElementById('up-message')?.value.trim() || '';
+      const res = await callAppTool('quota_app_push_update', {
+        forceUpdate: true,
+        useLatestRemote: true,
+        updateMessage,
+      });
+      const up = res?.lastUpdatePush;
+      uiState.pushUpdate = {
+        minVersion: up?.minRequiredVersion || uiState.pushUpdate.minVersion,
+        forceUpdate: true,
+        message: updateMessage,
+        initialized: true,
+      };
+      showToast(`已按远端最新版推送强制热更新 v${up?.minRequiredVersion || ''}`);
+    } else if (action === 'clear-force-update') {
+      await callAppTool('quota_app_push_update', {
+        minRequiredVersion: uiState.pushUpdate.minVersion || uiState.data?.pluginVersion || '1.3.2',
+        forceUpdate: false,
+        updateMessage: uiState.pushUpdate.message || '',
+      });
+      uiState.pushUpdate.forceUpdate = false;
+      showToast('已关闭强制更新拦截');
     } else if (action === 'open-arbitrate') {
       const bucket = btn.dataset.bucket === 'thirdParty' ? 'thirdParty' : 'gemini';
       if (btn.dataset.toggle === '1' && uiState.arbitrate.open && uiState.arbitrate.bucket === bucket) {
@@ -1531,7 +2093,7 @@ root.addEventListener('click', async (ev) => {
   }
 });
 
-// Preserve keyboard focus during live input edits in the arbitration panel.
+// Preserve keyboard focus & slider drag during live input edits.
 root.addEventListener('input', (ev) => {
   const el = ev.target;
   if (!el) return;
@@ -1540,6 +2102,18 @@ root.addEventListener('input', (ev) => {
     syncArbitratePreview();
   } else if (el.id === 'arb-note') {
     uiState.arbitrate.note = el.value;
+  } else if (el.id === 'contrib-range') {
+    uiState.contribute.amountInput = Number(el.value) > 0 ? String(Math.round(Number(el.value) * 100) / 100) : '';
+    syncContributePreview();
+  } else if (el.id === 'contrib-amount') {
+    uiState.contribute.amountInput = el.value;
+    syncContributePreview();
+  } else if (el.id === 'contrib-note') {
+    uiState.contribute.note = el.value;
+  } else if (el.id === 'up-min-version') {
+    uiState.pushUpdate.minVersion = el.value;
+  } else if (el.id === 'up-message') {
+    uiState.pushUpdate.message = el.value;
   }
 });
 
@@ -1556,6 +2130,15 @@ root.addEventListener('change', (ev) => {
     const checkedIds = Array.from(root.querySelectorAll('.fqg-arb-member-check:checked')).map((input) => input.value);
     uiState.arbitrate.selectedMemberIds = checkedIds;
     render();
+  } else if (el.id === 'contrib-bucket') {
+    uiState.contribute.bucket = el.value === 'thirdParty' ? 'thirdParty' : 'gemini';
+    uiState.contribute.amountInput = '';
+    render();
+  } else if (el.id === 'contrib-target') {
+    uiState.contribute.targetMemberId = el.value;
+    render();
+  } else if (el.id === 'up-force-toggle') {
+    uiState.pushUpdate.forceUpdate = Boolean(el.checked);
   }
 });
 

@@ -198,10 +198,14 @@ async function runMcpSmokeTest(dataDir) {
     assert.ok(toolNames.includes('quota_open_dashboard'), 'missing quota_open_dashboard');
     assert.ok(toolNames.includes('quota_status'), 'missing quota_status');
     assert.ok(toolNames.includes('quota_arbitrate_unattributed'), 'missing quota_arbitrate_unattributed');
+    assert.ok(toolNames.includes('quota_contribute_quota'), 'missing quota_contribute_quota');
+    assert.ok(toolNames.includes('quota_push_update'), 'missing quota_push_update');
     assert.ok(toolNames.includes('quota_check_update'), 'missing quota_check_update');
     assert.ok(toolNames.includes('quota_hot_update'), 'missing quota_hot_update');
     assert.ok(toolNames.includes('quota_app_get_state'), 'missing quota_app_get_state');
     assert.ok(toolNames.includes('quota_app_arbitrate'), 'missing quota_app_arbitrate');
+    assert.ok(toolNames.includes('quota_app_contribute_quota'), 'missing quota_app_contribute_quota');
+    assert.ok(toolNames.includes('quota_app_push_update'), 'missing quota_app_push_update');
     assert.ok(toolNames.includes('quota_app_check_update'), 'missing quota_app_check_update');
     assert.ok(toolNames.includes('quota_app_apply_update'), 'missing quota_app_apply_update');
     const dashTool = toolsRes.tools.find((t) => t.name === 'quota_open_dashboard');
@@ -247,6 +251,10 @@ async function main() {
     );
     assert.ok(html.includes('p-freepool-enabled'), 'dist/dashboard.html missing p-freepool-enabled');
     assert.ok(html.includes('p-notice-hours'), 'dist/dashboard.html missing p-notice-hours');
+    assert.ok(html.includes('quota_app_contribute_quota'), 'dist/dashboard.html missing quota_app_contribute_quota');
+    assert.ok(html.includes('quota_app_push_update'), 'dist/dashboard.html missing quota_app_push_update');
+    assert.ok(html.includes('contrib-range'), 'dist/dashboard.html missing contrib-range');
+    assert.ok(html.includes('push-force-update'), 'dist/dashboard.html missing push-force-update');
     assert.ok(
       /共享自由额度池|\\u5171\\u4eab\\u81ea\\u7531\\u989d\\u5ea6\\u6c60/i.test(html),
       'dist/dashboard.html missing Shared Free Quota Pool label'
@@ -1718,6 +1726,357 @@ async function main() {
       await m5Mock.close();
     }
     logPass('7e. Master-exclusive 5h dual quota tracking: isolation from member snapshots, QuotaManager view');
+
+    // 7f. Quota Contribution to Free Pool & Direct Member Gifting E2E
+    const ctMock = await startMockWorkerServer();
+    try {
+      const ctReset = new Date(Date.now() + 5 * 86400_000).toISOString();
+      const ctInit = await api(ctMock.url, '/api/families/init', {
+        method: 'POST',
+        body: {
+          familyId: 'fam_ct',
+          displayName: '母号',
+          reserveFloorPct: { gemini: 20, thirdParty: 20 },
+          snapshot: { gemini: { weeklyRemainingFraction: 0.70, weeklyResetTime: ctReset } },
+        },
+      });
+      const ctMasterTok = ctInit.data.masterToken;
+      const ctMasterId = ctInit.data.masterMemberId;
+
+      const mkCtMember = async (name, gCap) => {
+        const inv = await api(ctMock.url, '/api/families/fam_ct/invites', {
+          method: 'POST',
+          token: ctMasterTok,
+          body: { geminiWeeklyLimitPct: gCap, thirdPartyWeeklyLimitPct: 20 },
+        });
+        const j = await api(ctMock.url, '/api/families/fam_ct/join', {
+          method: 'POST',
+          body: { inviteCode: inv.data.invite.code, displayName: name },
+        });
+        return { id: j.data.memberId, token: j.data.memberToken };
+      };
+      const ctA = await mkCtMember('成员A', 30);
+      const ctB = await mkCtMember('成员B', 20);
+      const ctC = await mkCtMember('成员C', 10);
+      const ctUnlim = await mkCtMember('不限成员', null);
+      const ctZero = await mkCtMember('禁用成员', 0);
+
+      // Seed usage: A=10% used (20% rem), B=20% used (blocked), C=10% used (blocked)
+      const ctRaw = await ctMock.storage.get('family_state_v1');
+      ctRaw.members[ctA.id].buckets.gemini.attributedUsedPct = 10;
+      ctRaw.members[ctB.id].buckets.gemini.attributedUsedPct = 20;
+      ctRaw.members[ctC.id].buckets.gemini.attributedUsedPct = 10;
+      await ctMock.storage.put('family_state_v1', ctRaw);
+
+      // Verify peers directory leaks no tokens
+      const peersRes = await api(ctMock.url, '/api/families/fam_ct/state', { token: ctA.token });
+      assert.ok(Array.isArray(peersRes.data.peers) && peersRes.data.peers.length === 6);
+      assert.ok(!JSON.stringify(peersRes.data.peers).includes('tokenHash'));
+      assert.equal(peersRes.data.peers.find((x) => x.memberId === ctA.id).isSelf, true);
+
+      // B is initially blocked
+      const bBlocked = await api(ctMock.url, '/api/families/fam_ct/authorize', {
+        method: 'POST',
+        token: ctB.token,
+        body: { modelName: 'gemini-4-neon', hookVersion: '1.3.2' },
+      });
+      assert.equal(bBlocked.data.allowed, false);
+      assert.equal(bBlocked.data.code, 'MEMBER_LIMIT_EXCEEDED');
+
+      // A gifts 8.25% to B -> A effLimit=21.75%, B effLimit=28.25%
+      const giftRes = await api(ctMock.url, '/api/families/fam_ct/contribute', {
+        method: 'POST',
+        token: ctA.token,
+        body: { bucket: 'gemini', targetType: 'member', targetMemberId: ctB.id, amountPct: 8.25, note: '救急' },
+      });
+      assert.equal(giftRes.status, 200);
+      assert.equal(giftRes.data.contribution.amountPct, 8.25);
+      assert.equal(giftRes.data.state.memberState.effectiveLimits.gemini, 21.75);
+
+      // B is immediately unblocked on Worker AND local hook
+      const bAuthAfter = await api(ctMock.url, '/api/families/fam_ct/authorize', {
+        method: 'POST',
+        token: ctB.token,
+        body: { modelName: 'gemini-4-neon', hookVersion: '1.3.2' },
+      });
+      assert.equal(bAuthAfter.data.allowed, true);
+      assert.equal(bAuthAfter.data.memberState.effectiveLimits.gemini, 28.25);
+      assert.equal(bAuthAfter.data.memberState.usage.gemini.giftedInPct, 8.25);
+
+      const ctDataB = path.join(tmpRoot, 'ct-b-data');
+      fs.mkdirSync(ctDataB, { recursive: true });
+      fs.writeFileSync(path.join(ctDataB, 'config.json'), JSON.stringify({
+        role: 'member', workerUrl: ctMock.url, familyId: 'fam_ct', memberId: ctB.id, displayName: '成员B', token: ctB.token,
+      }));
+      fs.writeFileSync(path.join(ctDataB, 'state.json'), JSON.stringify({
+        lastSuccessfulSyncAt: new Date().toISOString(),
+        cachedPolicy: bAuthAfter.data.policy,
+        cachedPoolState: bAuthAfter.data.poolState,
+        cachedMemberState: bAuthAfter.data.memberState,
+      }));
+      const bHook = await runHook('PreInvocation', { conversationId: 'conv-ct-b', invocationNum: 0, modelName: 'gemini-4-neon' }, ctDataB);
+      assert.equal(bHook.parsed.terminationBehavior, undefined, 'B must be unblocked by gifted quota');
+
+      // A contributes 6.5% to Free Pool -> A effLimit=15.25%, freePool.source='contributed'
+      const fpContrib = await api(ctMock.url, '/api/families/fam_ct/contribute', {
+        method: 'POST',
+        token: ctA.token,
+        body: { bucket: 'gemini', targetType: 'free_pool', amountPct: 6.5 },
+      });
+      assert.equal(fpContrib.status, 200);
+      assert.equal(fpContrib.data.state.memberState.effectiveLimits.gemini, 15.25);
+      assert.equal(fpContrib.data.state.poolState.gemini.freePool.active, true);
+      assert.equal(fpContrib.data.state.poolState.gemini.freePool.source, 'contributed');
+      assert.equal(fpContrib.data.state.poolState.gemini.freePool.contributedTotalPct, 6.5);
+      assert.equal(fpContrib.data.state.poolState.gemini.freePool.contributedRemainingPct, 6.5);
+
+      // C (10%/10%) is now allowed via contributed free pool!
+      const cAuth = await api(ctMock.url, '/api/families/fam_ct/authorize', {
+        method: 'POST',
+        token: ctC.token,
+        body: { modelName: 'gemini-4-neon', hookVersion: '1.3.2' },
+      });
+      assert.equal(cAuth.data.allowed, true);
+      assert.equal(cAuth.data.code, 'OK_FREE_POOL');
+      assert.equal(cAuth.data.decision.freePoolSource, 'contributed');
+
+      // C consumes 4% -> pool 0.70 -> 0.66; contributedUsed=4, rem=2.5, C personalUsed stays 10!
+      const cRep = await api(ctMock.url, '/api/families/fam_ct/report', {
+        method: 'POST',
+        token: ctC.token,
+        body: {
+          events: [{ turnId: 'ct-c-1', bucket: 'gemini', costUnits: 1000, inputTokens: 500, outputTokens: 200 }],
+          snapshot: { gemini: { weeklyRemainingFraction: 0.66, weeklyResetTime: ctReset } },
+        },
+      });
+      assert.equal(cRep.data.poolState.gemini.freePool.contributedUsedPct, 4);
+      assert.equal(cRep.data.poolState.gemini.freePool.contributedRemainingPct, 2.5);
+      assert.equal(cRep.data.memberState.usage.gemini.freePoolUsedPct, 4);
+      assert.equal(cRep.data.memberState.usage.gemini.personalUsedPct, 10);
+
+      // Reserve floor protection: when pool drops to 18% (<= 20%), contributed pool MUST NOT bypass floor
+      const ctRawFloor = await ctMock.storage.get('family_state_v1');
+      ctRawFloor.pool.gemini.remainingFraction = 0.18;
+      await ctMock.storage.put('family_state_v1', ctRawFloor);
+      const cFloorBlock = await api(ctMock.url, '/api/families/fam_ct/authorize', {
+        method: 'POST',
+        token: ctC.token,
+        body: { modelName: 'gemini-4-neon', hookVersion: '1.3.2' },
+      });
+      assert.equal(cFloorBlock.data.allowed, false);
+      assert.equal(cFloorBlock.data.code, 'RESERVE_FLOOR_REACHED');
+      // Restore pool remaining to 0.66
+      ctRawFloor.pool.gemini.remainingFraction = 0.66;
+      await ctMock.storage.put('family_state_v1', ctRawFloor);
+
+      // Validations
+      const selfGift = await api(ctMock.url, '/api/families/fam_ct/contribute', {
+        method: 'POST', token: ctA.token,
+        body: { bucket: 'gemini', targetType: 'member', targetMemberId: ctA.id, amountPct: 1 },
+      });
+      assert.equal(selfGift.data.code, 'CANNOT_GIFT_SELF');
+
+      const overRem = await api(ctMock.url, '/api/families/fam_ct/contribute', {
+        method: 'POST', token: ctA.token,
+        body: { bucket: 'gemini', targetType: 'free_pool', amountPct: 9 },
+      });
+      assert.equal(overRem.data.code, 'AMOUNT_EXCEEDS_REMAINING');
+
+      const unlimErr = await api(ctMock.url, '/api/families/fam_ct/contribute', {
+        method: 'POST', token: ctUnlim.token,
+        body: { bucket: 'gemini', targetType: 'free_pool', amountPct: 1 },
+      });
+      assert.equal(unlimErr.data.code, 'UNLIMITED_MEMBER_CANNOT_CONTRIBUTE');
+
+      // Paused target rejected
+      await api(ctMock.url, `/api/families/fam_ct/members/${ctB.id}`, { method: 'PATCH', token: ctMasterTok, body: { paused: true } });
+      const pausedTarget = await api(ctMock.url, '/api/families/fam_ct/contribute', {
+        method: 'POST', token: ctA.token,
+        body: { bucket: 'gemini', targetType: 'member', targetMemberId: ctB.id, amountPct: 1 },
+      });
+      assert.equal(pausedTarget.data.code, 'TARGET_MEMBER_PAUSED');
+      await api(ctMock.url, `/api/families/fam_ct/members/${ctB.id}`, { method: 'PATCH', token: ctMasterTok, body: { paused: false } });
+
+      // 0% forbidden target respects freePoolAllowZeroCapMembers=false
+      await api(ctMock.url, '/api/families/fam_ct/policy', {
+        method: 'PATCH', token: ctMasterTok,
+        body: { resetReleasePolicy: { freePoolAllowZeroCapMembers: false } },
+      });
+      const zeroForbid = await api(ctMock.url, '/api/families/fam_ct/contribute', {
+        method: 'POST', token: ctA.token,
+        body: { bucket: 'gemini', targetType: 'member', targetMemberId: ctZero.id, amountPct: 1 },
+      });
+      assert.equal(zeroForbid.data.code, 'TARGET_BUCKET_FORBIDDEN');
+      await api(ctMock.url, '/api/families/fam_ct/policy', {
+        method: 'PATCH', token: ctMasterTok,
+        body: { resetReleasePolicy: { freePoolAllowZeroCapMembers: true } },
+      });
+
+      // Recipient > 100% rejected
+      await api(ctMock.url, `/api/families/fam_ct/members/${ctB.id}`, {
+        method: 'PATCH', token: ctMasterTok,
+        body: { geminiWeeklyLimitPct: 91 }, // eff = 91 + 8.25 = 99.25
+      });
+      const over100 = await api(ctMock.url, '/api/families/fam_ct/contribute', {
+        method: 'POST', token: ctA.token,
+        body: { bucket: 'gemini', targetType: 'member', targetMemberId: ctB.id, amountPct: 1 },
+      });
+      assert.equal(over100.data.code, 'RECIPIENT_LIMIT_EXCEEDED');
+
+      // Master unlimited can contribute & gift via QuotaManager
+      const ctDataM = path.join(tmpRoot, 'ct-m-data');
+      fs.mkdirSync(ctDataM, { recursive: true });
+      fs.writeFileSync(path.join(ctDataM, 'config.json'), JSON.stringify({
+        role: 'master', workerUrl: ctMock.url, familyId: 'fam_ct', memberId: ctMasterId, displayName: '母号', token: ctMasterTok,
+      }));
+      fs.writeFileSync(path.join(ctDataM, 'state.json'), JSON.stringify({}));
+      const masterMgr = new QuotaManager(ctDataM);
+      const mGift = await masterMgr.contributeQuota({
+        bucket: 'gemini', targetType: 'member', targetMemberId: ctC.id, amountPct: 5, note: '母号补贴',
+      });
+      assert.equal(mGift.contribution.amountPct, 5);
+      assert.equal(mGift.status.poolState.gemini.freePool.contributedActive, true, 'QuotaManager must preserve contributedActive outside 4h window');
+
+      // individual mode rejects contribute
+      await api(ctMock.url, '/api/families/fam_ct/policy', { method: 'PATCH', token: ctMasterTok, body: { mode: 'individual' } });
+      const indErr = await api(ctMock.url, '/api/families/fam_ct/contribute', {
+        method: 'POST', token: ctA.token, body: { bucket: 'gemini', targetType: 'free_pool', amountPct: 1 },
+      });
+      assert.equal(indErr.data.code, 'CONTRIBUTE_SHARED_POOL_ONLY');
+      await api(ctMock.url, '/api/families/fam_ct/policy', { method: 'PATCH', token: ctMasterTok, body: { mode: 'shared_pool' } });
+
+      // Rollover resets all contribution & gift counters while preserving base limits
+      const nextWeek = new Date(Date.now() + 12 * 86400_000).toISOString();
+      const ctRoll = await api(ctMock.url, '/api/families/fam_ct/report', {
+        method: 'POST', token: ctMasterTok,
+        body: { snapshot: { gemini: { weeklyRemainingFraction: 1.0, weeklyResetTime: nextWeek } } },
+      });
+      assert.deepEqual(ctRoll.data.rollovers, ['gemini']);
+      assert.equal(ctRoll.data.poolState.gemini.freePool.contributedTotalPct, 0);
+      assert.equal(ctRoll.data.poolState.gemini.freePool.contributedUsedPct, 0);
+      const postA = ctRoll.data.members.find((m) => m.memberId === ctA.id);
+      assert.equal(postA.limits.gemini, 30);
+      assert.equal(postA.effectiveLimits.gemini, 30);
+      assert.equal(postA.usage.gemini.contributedToFreePoolPct, 0);
+      assert.equal(postA.usage.gemini.giftedOutPct, 0);
+    } finally {
+      await ctMock.close();
+    }
+    logPass('7f. Quota contribution to free pool & member gifting E2E: 0.01% math, reserve floor, validations, rollover, QuotaManager');
+
+    // 7g. Hot-Update Push & Mandatory Force-Update Enforcement (incl. legacy v1.3.1 shim)
+    const upMock = await startMockWorkerServer();
+    try {
+      const upInit = await api(upMock.url, '/api/families/init', {
+        method: 'POST',
+        body: { familyId: 'fam_up', displayName: '母号', clientVersion: '1.3.2' },
+      });
+      const upMasterTok = upInit.data.masterToken;
+      const upInv = await api(upMock.url, '/api/families/fam_up/invites', {
+        method: 'POST', token: upMasterTok,
+        body: { geminiWeeklyLimitPct: 50, thirdPartyWeeklyLimitPct: 50 },
+      });
+      const upJoin = await api(upMock.url, '/api/families/fam_up/join', {
+        method: 'POST',
+        body: { inviteCode: upInv.data.invite.code, displayName: '老版本成员', clientVersion: '1.3.1' },
+      });
+      const upMemTok = upJoin.data.memberToken;
+      const upMemId = upJoin.data.memberId;
+
+      // Non-master cannot push update
+      const forbidPush = await api(upMock.url, '/api/families/fam_up/updates/push', {
+        method: 'POST', token: upMemTok,
+        body: { minRequiredVersion: '1.3.2', forceUpdate: true },
+      });
+      assert.equal(forbidPush.status, 403);
+      assert.equal(forbidPush.data.code, 'MASTER_ONLY');
+
+      // Master pushes mandatory v1.3.2
+      const pushRes = await api(upMock.url, '/api/families/fam_up/updates/push', {
+        method: 'POST', token: upMasterTok,
+        body: { minRequiredVersion: '1.3.2', forceUpdate: true, updateMessage: '请更新至1.3.2' },
+      });
+      assert.equal(pushRes.status, 200);
+      assert.equal(pushRes.data.updatePolicy.forceUpdate, true);
+      assert.equal(pushRes.data.updatePolicy.minRequiredVersion, '1.3.2');
+
+      // Legacy v1.3.1 client hits UPDATE_REQUIRED AND receives legacyForceUpdateShim (paused=true)
+      const legacyAuth = await api(upMock.url, '/api/families/fam_up/authorize', {
+        method: 'POST', token: upMemTok,
+        body: { modelName: 'gemini-4-neon', hookVersion: '1.3.1' },
+      });
+      assert.equal(legacyAuth.data.allowed, false);
+      assert.equal(legacyAuth.data.code, 'UPDATE_REQUIRED');
+      assert.equal(legacyAuth.data.memberState.paused, true);
+      assert.equal(legacyAuth.data.memberState.legacyForceUpdateShim, true);
+      assert.ok(legacyAuth.data.memberState.displayName.includes('1.3.2'));
+
+      // Stored member in Master view is NOT mutated to paused!
+      const mView = await api(upMock.url, '/api/families/fam_up/state', { token: upMasterTok });
+      const mMem = mView.data.members.find((m) => m.memberId === upMemId);
+      assert.equal(mMem.paused, false, 'Legacy shim must never mutate stored paused flag');
+      assert.equal(mMem.updateRequired, true);
+
+      // Once member upgrades to v1.3.2 -> immediately unblocked & shim removed
+      const upgradedAuth = await api(upMock.url, '/api/families/fam_up/authorize', {
+        method: 'POST', token: upMemTok,
+        body: { modelName: 'gemini-4-neon', hookVersion: '1.3.2' },
+      });
+      assert.equal(upgradedAuth.data.allowed, true);
+      assert.equal(upgradedAuth.data.memberState.paused, false);
+      assert.equal(upgradedAuth.data.memberState.legacyForceUpdateShim, undefined);
+      assert.equal(upgradedAuth.data.memberState.updateRequired, false);
+
+      // Master pushes future v1.3.3 -> local v1.3.2 hook blocks with UPDATE_REQUIRED without legacy shim,
+      // PreToolUse still exempts quota_hot_update and quota_open_dashboard while denying other tools
+      await api(upMock.url, '/api/families/fam_up/updates/push', {
+        method: 'POST', token: upMasterTok,
+        body: { minRequiredVersion: '1.3.3', forceUpdate: true, updateMessage: '未来版本' },
+      });
+      const futureAuth = await api(upMock.url, '/api/families/fam_up/authorize', {
+        method: 'POST', token: upMemTok,
+        body: { modelName: 'gemini-4-neon', hookVersion: '1.3.2' },
+      });
+      assert.equal(futureAuth.data.allowed, false);
+      assert.equal(futureAuth.data.code, 'UPDATE_REQUIRED');
+      assert.equal(futureAuth.data.memberState.paused, false);
+      assert.equal(futureAuth.data.memberState.legacyForceUpdateShim, undefined);
+
+      const upDataDir = path.join(tmpRoot, 'up-mem-data');
+      fs.mkdirSync(upDataDir, { recursive: true });
+      fs.writeFileSync(path.join(upDataDir, 'config.json'), JSON.stringify({
+        role: 'member', workerUrl: upMock.url, familyId: 'fam_up', memberId: upMemId, displayName: '成员', token: upMemTok,
+      }));
+      fs.writeFileSync(path.join(upDataDir, 'state.json'), JSON.stringify({
+        lastSuccessfulSyncAt: new Date().toISOString(),
+        cachedPolicy: futureAuth.data.policy,
+        cachedPoolState: futureAuth.data.poolState,
+        cachedMemberState: futureAuth.data.memberState,
+      }));
+      const preUpBlock = await runHook('PreInvocation', { conversationId: 'conv-up', invocationNum: 0, modelName: 'gemini-4-neon' }, upDataDir);
+      assertStrictPreInvocationSchema(preUpBlock.parsed);
+      assert.equal(preUpBlock.parsed.terminationBehavior, 'terminate');
+      assert.ok(preUpBlock.parsed.injectSteps[0].errorMessage.userMessage.includes('1.3.3'));
+
+      const toolOther = await runHook('PreToolUse', { toolCall: { name: 'run_command', args: {} } }, upDataDir);
+      assert.equal(toolOther.parsed.decision, 'deny');
+      const toolHotUp = await runHook('PreToolUse', { toolCall: { name: 'quota_hot_update', args: {} } }, upDataDir);
+      assert.equal(toolHotUp.parsed.decision, undefined, 'PreToolUse must exempt quota_hot_update');
+
+      // Clearing forceUpdate immediately unblocks
+      await api(upMock.url, '/api/families/fam_up/updates/push', {
+        method: 'POST', token: upMasterTok,
+        body: { minRequiredVersion: '1.3.3', forceUpdate: false },
+      });
+      const clearedAuth = await api(upMock.url, '/api/families/fam_up/authorize', {
+        method: 'POST', token: upMemTok,
+        body: { modelName: 'gemini-4-neon', hookVersion: '1.3.2' },
+      });
+      assert.equal(clearedAuth.data.allowed, true);
+    } finally {
+      await upMock.close();
+    }
+    logPass('7g. Mandatory hot-update push E2E: RBAC, v1.3.1 legacy shim (non-mutating), UPDATE_REQUIRED hook block, exempt self-tools, upgrade unlock');
 
     // 8. Syntax check Cloudflare Worker entrypoint via node --check
     for (const rel of ['cloudflare-worker/src/attribution.js', 'cloudflare-worker/src/core.js', 'cloudflare-worker/src/familyDO.js', 'cloudflare-worker/src/index.js']) {

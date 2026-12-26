@@ -268,6 +268,11 @@ export function createQuotaMcpServer() {
           freePoolIncludeReserveFloor: z.boolean().optional(),
           freePoolAllowZeroCapMembers: z.boolean().optional(),
         }).optional(),
+        updatePolicy: z.object({
+          minRequiredVersion: z.string().nullable().optional(),
+          forceUpdate: z.boolean().optional(),
+          updateMessage: z.string().max(200).optional(),
+        }).optional(),
         allowMasterSelfBlock: z.boolean().optional(),
       },
     },
@@ -299,6 +304,57 @@ export function createQuotaMcpServer() {
         const { arbitration, status } = await manager.arbitrateUnattributed(args);
         return okModel({
           arbitration,
+          summary: manager.getSafeSummaryForModel(status),
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    'quota_contribute_quota',
+    {
+      title: 'Contribute or Gift Remaining Quota',
+      description: '成员（或母号）在共享池模式下将当前剩余周额度贡献至「共享自由额度池」或定向赠予给指定家庭成员（仅本周期有效，精确到 0.01%）。',
+      inputSchema: {
+        bucket: z.enum(['gemini', 'thirdParty']).describe('要贡献/赠予的额度桶：gemini 或 thirdParty'),
+        targetType: z.enum(['free_pool', 'member']).describe('去向：free_pool（共享自由池）或 member（定向赠予个人）'),
+        amountPct: z.number().gt(0).max(100).describe('要转出的百分比（如 5 或 8.25）'),
+        targetMemberId: z.string().optional().describe('当 targetType=member 时必填，接收赠予的成员 ID'),
+        note: z.string().max(120).optional().describe('可选备注'),
+      },
+    },
+    async (args) => {
+      try {
+        const { contribution, status } = await manager.contributeQuota(args);
+        return okModel({
+          contribution,
+          summary: manager.getSafeSummaryForModel(status),
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    'quota_push_update',
+    {
+      title: 'Push Mandatory Hot Update',
+      description: '母号推送热更新版本并可开启强制更新后使用：低于 minRequiredVersion 的子成员会被拦截（UPDATE_REQUIRED）直至热更新完成。',
+      inputSchema: {
+        minRequiredVersion: z.string().optional().describe('要求的最低插件版本号（如 1.3.2）；留空且开启 forceUpdate 时将自动取远端最新版'),
+        forceUpdate: z.boolean().optional().default(true).describe('是否开启强制更新后使用'),
+        updateMessage: z.string().max(200).optional().describe('向成员展示的更新说明'),
+        useLatestRemote: z.boolean().optional().default(false).describe('是否自动读取 GitHub 仓库最新版本号作为目标版本'),
+      },
+    },
+    async (args) => {
+      try {
+        const { updatePolicy, status } = await manager.pushUpdate(args);
+        return okModel({
+          updatePolicy,
           summary: manager.getSafeSummaryForModel(status),
         });
       } catch (err) {
@@ -547,6 +603,11 @@ export function createQuotaMcpServer() {
           freePoolIncludeReserveFloor: z.boolean().optional(),
           freePoolAllowZeroCapMembers: z.boolean().optional(),
         }).optional(),
+        updatePolicy: z.object({
+          minRequiredVersion: z.string().nullable().optional(),
+          forceUpdate: z.boolean().optional(),
+          updateMessage: z.string().max(200).optional(),
+        }).optional(),
         allowMasterSelfBlock: z.boolean().optional(),
       },
       _meta: APP_ONLY,
@@ -579,6 +640,53 @@ export function createQuotaMcpServer() {
       try {
         const { arbitration, status } = await manager.arbitrateUnattributed(args);
         return okApp({ ...status, lastArbitration: arbitration }, 'Quota arbitrated');
+      } catch (err) {
+        return errResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    'quota_app_contribute_quota',
+    {
+      title: 'App Contribute or Gift Quota',
+      description: 'App-only: contribute remaining quota to free pool or gift to a chosen member.',
+      inputSchema: {
+        bucket: z.enum(['gemini', 'thirdParty']),
+        targetType: z.enum(['free_pool', 'member']),
+        amountPct: z.number().gt(0).max(100),
+        targetMemberId: z.string().optional(),
+        note: z.string().max(120).optional(),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        const { contribution, status } = await manager.contributeQuota(args);
+        return okApp({ ...status, lastContribution: contribution }, 'Quota contributed');
+      } catch (err) {
+        return errResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    'quota_app_push_update',
+    {
+      title: 'App Push Mandatory Hot Update',
+      description: 'App-only: master pushes a mandatory or optional hot-update target version.',
+      inputSchema: {
+        minRequiredVersion: z.string().optional(),
+        forceUpdate: z.boolean().optional(),
+        updateMessage: z.string().max(200).optional(),
+        useLatestRemote: z.boolean().optional(),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        const { updatePolicy, status } = await manager.pushUpdate(args);
+        return okApp({ ...status, lastUpdatePush: updatePolicy }, 'Update pushed');
       } catch (err) {
         return errResult(err);
       }

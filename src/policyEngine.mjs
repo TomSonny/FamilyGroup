@@ -1,3 +1,4 @@
+import { compareSemver, getCurrentPluginVersion } from './config.mjs';
 import { resolveModelBucketStrict } from './transcriptParser.mjs';
 
 const BUCKETS = ['gemini', 'thirdParty'];
@@ -6,6 +7,50 @@ const BUCKET_LABELS = {
   gemini: 'Gemini 周额度',
   thirdParty: 'Claude / GPT 第三方周额度',
 };
+
+export const DEFAULT_UPDATE_POLICY = {
+  minRequiredVersion: null,
+  forceUpdate: false,
+  updateMessage: '',
+  pushedAt: null,
+  pushedBy: null,
+};
+
+export function normalizeUpdatePolicy(policy) {
+  const raw = policy?.updatePolicy && typeof policy.updatePolicy === 'object'
+    ? policy.updatePolicy
+    : {};
+  const minRaw = raw.minRequiredVersion ? String(raw.minRequiredVersion).trim().replace(/^v/i, '') : '';
+  const minRequiredVersion = /^\d+\.\d+\.\d+$/.test(minRaw) ? minRaw : null;
+  const forceUpdate = Boolean(raw.forceUpdate && minRequiredVersion);
+  return {
+    minRequiredVersion,
+    forceUpdate,
+    updateMessage: String(raw.updateMessage || '').trim().slice(0, 200),
+    pushedAt: raw.pushedAt || null,
+    pushedBy: raw.pushedBy || null,
+  };
+}
+
+export function collectUpdateNotices({ config, state, pluginVersion } = {}) {
+  if (!config || config.role === 'unconfigured') return [];
+  const policy = state?.policy || state?.cachedPolicy || {};
+  const up = normalizeUpdatePolicy(policy);
+  if (!up.minRequiredVersion) return [];
+  const localVersion = pluginVersion || getCurrentPluginVersion();
+  if (compareSemver(localVersion, up.minRequiredVersion) >= 0) return [];
+  const note = up.updateMessage ? `（${up.updateMessage}）` : '';
+  return [
+    {
+      minRequiredVersion: up.minRequiredVersion,
+      pushedAt: up.pushedAt || '',
+      forceUpdate: up.forceUpdate,
+      message: up.forceUpdate
+        ? `⚠️ 插件强制更新提醒：母号已推送 v${up.minRequiredVersion}${note}，您当前为 v${localVersion}。请打开 Family Quota Guard 面板点击「立即强制热更新」。`
+        : `🔔 插件更新提醒：母号已推送 v${up.minRequiredVersion}${note}，您当前为 v${localVersion}。可在 Family Quota Guard 面板点击「一键热更新」。`,
+    },
+  ];
+}
 
 export const DEFAULT_RESET_RELEASE_POLICY = {
   noticeHoursBeforeReset: 4,
@@ -145,18 +190,26 @@ function clampPct(val) {
   return Math.max(0, Math.min(100, Math.round(n * 1000) / 1000));
 }
 
-export function evaluateLocalDecision({ config, state, modelName, bucket, nowMs = Date.now(), isOffline = false }) {
+export function evaluateLocalDecision({ config, state, modelName, bucket, nowMs = Date.now(), isOffline = false, pluginVersion } = {}) {
   if (!config || config.role === 'unconfigured' || !config.workerUrl || !config.token) {
     return { allowed: true, code: 'UNCONFIGURED', reason: '', inOfflineGrace: false, graceRemainingMinutes: null };
   }
 
+  const localVersion = pluginVersion || getCurrentPluginVersion();
   const policy = state?.policy || state?.cachedPolicy || {
     mode: 'shared_pool',
     reserveFloorPct: { gemini: 20, thirdParty: 20 },
     offlinePolicy: { mode: 'grace_strict', graceMinutes: 10 },
     resetReleasePolicy: { ...DEFAULT_RESET_RELEASE_POLICY },
+    updatePolicy: { ...DEFAULT_UPDATE_POLICY },
     allowMasterSelfBlock: false,
   };
+  const updatePolicy = normalizeUpdatePolicy(policy);
+  const updateRequired = Boolean(
+    updatePolicy.forceUpdate &&
+    updatePolicy.minRequiredVersion &&
+    compareSemver(localVersion, updatePolicy.minRequiredVersion) < 0
+  );
 
   if (config.role === 'master' && !policy.allowMasterSelfBlock) {
     return {
@@ -167,6 +220,8 @@ export function evaluateLocalDecision({ config, state, modelName, bucket, nowMs 
       graceRemainingMinutes: null,
       freePoolActive: false,
       freePoolRemainingPct: 0,
+      updateRequired,
+      minRequiredVersion: updatePolicy.minRequiredVersion,
       blockedBuckets: [],
     };
   }
@@ -180,6 +235,24 @@ export function evaluateLocalDecision({ config, state, modelName, bucket, nowMs 
       graceRemainingMinutes: null,
       freePoolActive: false,
       freePoolRemainingPct: 0,
+      updateRequired: false,
+      minRequiredVersion: updatePolicy.minRequiredVersion,
+      blockedBuckets: ['gemini', 'thirdParty'],
+    };
+  }
+
+  if (config.role !== 'master' && updateRequired) {
+    const notePart = updatePolicy.updateMessage ? `（更新说明：${updatePolicy.updateMessage}）` : '';
+    return {
+      allowed: false,
+      code: 'UPDATE_REQUIRED',
+      reason: `⛔ Family Quota Guard：当前插件版本 v${String(localVersion).replace(/^v/i, '')} 低于母号要求的最低版本 v${updatePolicy.minRequiredVersion}${notePart}。请打开 Family Quota Guard 面板，点击「立即强制热更新」升级后再继续使用。`,
+      inOfflineGrace: false,
+      graceRemainingMinutes: null,
+      freePoolActive: false,
+      freePoolRemainingPct: 0,
+      updateRequired: true,
+      minRequiredVersion: updatePolicy.minRequiredVersion,
       blockedBuckets: ['gemini', 'thirdParty'],
     };
   }
@@ -233,7 +306,8 @@ export function evaluateLocalDecision({ config, state, modelName, bucket, nowMs 
   const member = state?.cachedMemberState;
   const pool = state?.cachedPoolState;
 
-  if (member?.paused) {
+  const effectivePaused = Boolean(member?.paused) && !(member?.legacyForceUpdateShim && !updateRequired);
+  if (effectivePaused) {
     return {
       allowed: false,
       code: 'MEMBER_PAUSED',
@@ -242,6 +316,8 @@ export function evaluateLocalDecision({ config, state, modelName, bucket, nowMs 
       graceRemainingMinutes,
       freePoolActive: false,
       freePoolRemainingPct: 0,
+      updateRequired: false,
+      minRequiredVersion: updatePolicy.minRequiredVersion,
       blockedBuckets: ['gemini', 'thirdParty'],
     };
   }
@@ -252,8 +328,15 @@ export function evaluateLocalDecision({ config, state, modelName, bucket, nowMs 
   for (const b of BUCKETS) {
     const poolBucket = pool?.[b] || {};
     const memberBucket = member?.usage?.[b] || {};
-    const limitPct = member?.limits?.[b];
+    const baseLimitPct = member?.limits?.[b];
+    const limitPct = member?.effectiveLimits && member.effectiveLimits[b] !== undefined
+      ? member.effectiveLimits[b]
+      : baseLimitPct;
     const baseUsed = Number(memberBucket.usedPct || 0);
+    const freePoolUsedBase = Number(memberBucket.freePoolUsedPct || 0);
+    const basePersonal = typeof memberBucket.personalUsedPct === 'number' && Number.isFinite(memberBucket.personalUsedPct)
+      ? Math.max(0, Math.min(100, memberBucket.personalUsedPct))
+      : Math.max(0, baseUsed - freePoolUsedBase);
     const rawRate = Number(poolBucket.pctPerCostUnit || 1e-7);
     const rate = Number.isFinite(rawRate) && rawRate > 0 ? Math.max(1e-9, Math.min(0.0001, rawRate)) : 1e-7;
     const pendingUnits = Number(state?.localOfflinePending?.[b]?.costUnits || 0);
@@ -268,8 +351,26 @@ export function evaluateLocalDecision({ config, state, modelName, bucket, nowMs 
       estimatedExtraPct = Math.min(estimatedExtraPct, Math.max(0, maxAllowedTotal - baseUsed));
     }
     const usedPct = clampPct(baseUsed + estimatedExtraPct);
+    const personalUsedPct = clampPct(basePersonal + estimatedExtraPct);
     const reserveFloorPct = Number(policy.reserveFloorPct?.[b] ?? 0);
     const win = computeBucketResetWindow(poolBucket, policy, b, nowMs);
+
+    const fpMeta = poolBucket.freePool || {};
+    const contribRawRem = Math.max(0, Number(fpMeta.contributedRawRemainingPct ?? 0));
+    const contribPoolAboveFloor = poolRemainingPct === null
+      ? contribRawRem
+      : Math.max(0, poolRemainingPct - reserveFloorPct);
+    const contribRem = Math.max(0, Math.min(contribRawRem, contribPoolAboveFloor));
+    const contribActive = policy.mode === 'shared_pool' && contribRem > 0;
+    const isReserveFloorHit =
+      policy.mode === 'shared_pool' &&
+      config.role !== 'master' &&
+      poolRemainingPct !== null &&
+      reserveFloorPct > 0 &&
+      poolRemainingPct <= reserveFloorPct;
+    const pendingOverflow = typeof limitPct === 'number' && Number.isFinite(limitPct)
+      ? Math.max(0, personalUsedPct - limitPct)
+      : 0;
 
     let res;
     if (win.freePoolActive) {
@@ -280,10 +381,12 @@ export function evaluateLocalDecision({ config, state, modelName, bucket, nowMs 
           reason: `⛔ Family Quota Guard：母号已禁止您使用 ${BUCKET_LABELS[b]}（上限 0%）。可切换至其他允许的模型或联系母号调整阈值。`,
           bucket: b,
           usedPct,
+          personalUsedPct,
           limitPct,
           poolRemainingPct,
           reserveFloorPct,
           freePoolActive: false,
+          freePoolSource: 'none',
           freePoolRemainingPct: win.freePoolRemainingPct,
           inOfflineGrace,
           graceRemainingMinutes,
@@ -295,62 +398,138 @@ export function evaluateLocalDecision({ config, state, modelName, bucket, nowMs 
           reason: '',
           bucket: b,
           usedPct,
+          personalUsedPct,
           limitPct: limitPct ?? null,
           poolRemainingPct,
           reserveFloorPct,
           freePoolActive: true,
+          freePoolSource: contribActive ? 'both' : 'reset_window',
           freePoolRemainingPct: win.freePoolRemainingPct,
           inOfflineGrace,
           graceRemainingMinutes,
         };
       }
-    } else if (typeof limitPct === 'number' && Number.isFinite(limitPct) && usedPct >= limitPct) {
-      res = limitPct === 0
-        ? {
+    } else if (typeof limitPct === 'number' && Number.isFinite(limitPct) && personalUsedPct >= limitPct) {
+      if (limitPct === 0 && !win.freePoolAllowZeroCapMembers) {
+        res = {
+          allowed: false,
+          code: 'BUCKET_FORBIDDEN',
+          reason: `⛔ Family Quota Guard：母号已禁止您使用 ${BUCKET_LABELS[b]}（上限 0%）。可切换至其他允许的模型或联系母号调整阈值。`,
+          bucket: b,
+          usedPct,
+          personalUsedPct,
+          limitPct,
+          poolRemainingPct,
+          reserveFloorPct,
+          freePoolActive: false,
+          freePoolSource: 'none',
+          freePoolRemainingPct: 0,
+          inOfflineGrace,
+          graceRemainingMinutes,
+        };
+      } else if (policy.mode === 'shared_pool' && contribRawRem > 0) {
+        if (isReserveFloorHit) {
+          res = {
             allowed: false,
-            code: 'BUCKET_FORBIDDEN',
-            reason: `⛔ Family Quota Guard：母号已禁止您使用 ${BUCKET_LABELS[b]}（上限 0%）。可切换至其他允许的模型或联系母号调整阈值。`,
+            code: 'RESERVE_FLOOR_REACHED',
+            reason: `⛔ Family Quota Guard：共享家庭池 ${BUCKET_LABELS[b]} 剩余 ${poolRemainingPct.toFixed(1)}% 已触及母号预留底线 ${reserveFloorPct.toFixed(1)}%（重置时间：${formatReset(poolBucket.cycleResetTime)}），子成员已暂停消耗。`,
             bucket: b,
             usedPct,
+            personalUsedPct,
             limitPct,
             poolRemainingPct,
             reserveFloorPct,
             freePoolActive: false,
-            freePoolRemainingPct: 0,
-            inOfflineGrace,
-            graceRemainingMinutes,
-          }
-        : {
-            allowed: false,
-            code: 'MEMBER_LIMIT_EXCEEDED',
-            reason: `⛔ Family Quota Guard：您已达到母号设置的 ${BUCKET_LABELS[b]} 阈值（已用 ${usedPct.toFixed(1)}% / 上限 ${limitPct.toFixed(1)}%，重置时间：${formatReset(poolBucket.cycleResetTime)}），无法继续消耗该额度。`,
-            bucket: b,
-            usedPct,
-            limitPct,
-            poolRemainingPct,
-            reserveFloorPct,
-            freePoolActive: false,
+            freePoolSource: 'none',
             freePoolRemainingPct: 0,
             inOfflineGrace,
             graceRemainingMinutes,
           };
-    } else if (
-      policy.mode === 'shared_pool' &&
-      config.role !== 'master' &&
-      poolRemainingPct !== null &&
-      reserveFloorPct > 0 &&
-      poolRemainingPct <= reserveFloorPct
-    ) {
+        } else if (contribRem > 0 && pendingOverflow < contribRem) {
+          res = {
+            allowed: true,
+            code: inOfflineGrace ? 'OK_OFFLINE_GRACE' : 'OK_FREE_POOL',
+            reason: '',
+            bucket: b,
+            usedPct,
+            personalUsedPct,
+            limitPct,
+            poolRemainingPct,
+            reserveFloorPct,
+            freePoolActive: true,
+            freePoolSource: 'contributed',
+            freePoolRemainingPct: Math.round(Math.max(0, contribRem - pendingOverflow) * 1000) / 1000,
+            inOfflineGrace,
+            graceRemainingMinutes,
+          };
+        } else {
+          res = {
+            allowed: false,
+            code: limitPct === 0 ? 'BUCKET_FORBIDDEN' : 'MEMBER_LIMIT_EXCEEDED',
+            reason: limitPct === 0
+              ? `⛔ Family Quota Guard：母号已禁止您使用 ${BUCKET_LABELS[b]}（上限 0%）。可切换至其他允许的模型或联系母号调整阈值。`
+              : `⛔ Family Quota Guard：您已达到 ${BUCKET_LABELS[b]} 有效上限（已用 ${personalUsedPct.toFixed(1)}% / 上限 ${limitPct.toFixed(1)}%），且成员贡献自由池已耗尽（重置时间：${formatReset(poolBucket.cycleResetTime)}）。`,
+            bucket: b,
+            usedPct,
+            personalUsedPct,
+            limitPct,
+            poolRemainingPct,
+            reserveFloorPct,
+            freePoolActive: false,
+            freePoolSource: 'none',
+            freePoolRemainingPct: 0,
+            inOfflineGrace,
+            graceRemainingMinutes,
+          };
+        }
+      } else {
+        res = limitPct === 0
+          ? {
+              allowed: false,
+              code: 'BUCKET_FORBIDDEN',
+              reason: `⛔ Family Quota Guard：母号已禁止您使用 ${BUCKET_LABELS[b]}（上限 0%）。可切换至其他允许的模型或联系母号调整阈值。`,
+              bucket: b,
+              usedPct,
+              personalUsedPct,
+              limitPct,
+              poolRemainingPct,
+              reserveFloorPct,
+              freePoolActive: false,
+              freePoolSource: 'none',
+              freePoolRemainingPct: 0,
+              inOfflineGrace,
+              graceRemainingMinutes,
+            }
+          : {
+              allowed: false,
+              code: 'MEMBER_LIMIT_EXCEEDED',
+              reason: `⛔ Family Quota Guard：您已达到母号设置的 ${BUCKET_LABELS[b]} 阈值（已用 ${personalUsedPct.toFixed(1)}% / 上限 ${limitPct.toFixed(1)}%，重置时间：${formatReset(poolBucket.cycleResetTime)}），无法继续消耗该额度。`,
+              bucket: b,
+              usedPct,
+              personalUsedPct,
+              limitPct,
+              poolRemainingPct,
+              reserveFloorPct,
+              freePoolActive: false,
+              freePoolSource: 'none',
+              freePoolRemainingPct: 0,
+              inOfflineGrace,
+              graceRemainingMinutes,
+            };
+      }
+    } else if (isReserveFloorHit) {
       res = {
         allowed: false,
         code: 'RESERVE_FLOOR_REACHED',
         reason: `⛔ Family Quota Guard：共享家庭池 ${BUCKET_LABELS[b]} 剩余 ${poolRemainingPct.toFixed(1)}% 已触及母号预留底线 ${reserveFloorPct.toFixed(1)}%（重置时间：${formatReset(poolBucket.cycleResetTime)}），子成员已暂停消耗。`,
         bucket: b,
         usedPct,
+        personalUsedPct,
         limitPct: limitPct ?? null,
         poolRemainingPct,
         reserveFloorPct,
         freePoolActive: false,
+        freePoolSource: 'none',
         freePoolRemainingPct: 0,
         inOfflineGrace,
         graceRemainingMinutes,
@@ -362,11 +541,13 @@ export function evaluateLocalDecision({ config, state, modelName, bucket, nowMs 
         reason: '',
         bucket: b,
         usedPct,
+        personalUsedPct,
         limitPct: limitPct ?? null,
         poolRemainingPct,
         reserveFloorPct,
-        freePoolActive: false,
-        freePoolRemainingPct: 0,
+        freePoolActive: contribActive,
+        freePoolSource: contribActive ? 'contributed' : 'none',
+        freePoolRemainingPct: contribActive ? contribRem : 0,
         inOfflineGrace,
         graceRemainingMinutes,
       };

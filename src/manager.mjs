@@ -1,4 +1,5 @@
 import {
+  compareSemver,
   encodeJoinToken,
   decodeJoinToken,
   getCurrentPluginVersion,
@@ -17,6 +18,7 @@ import {
   computeBucketResetWindow,
   evaluateLocalDecision,
   normalizeResetReleasePolicy,
+  normalizeUpdatePolicy,
 } from './policyEngine.mjs';
 import { createSyncClient, SyncHttpError } from './syncClient.mjs';
 import { applyHotUpdate, checkForUpdate, UPDATE_CHECK_INTERVAL_MS } from './updater.mjs';
@@ -34,6 +36,8 @@ export function applyServerStateSnapshot(state, serverData) {
   if (serverData.memberState) state.cachedMemberState = serverData.memberState;
   if (serverData.decision) state.cachedDecision = serverData.decision;
   if (Array.isArray(serverData.members)) state.cachedMembers = serverData.members;
+  if (Array.isArray(serverData.peers)) state.cachedPeers = serverData.peers;
+  if (Array.isArray(serverData.contributions)) state.cachedContributions = serverData.contributions;
   if (Array.isArray(serverData.invites)) state.cachedInvites = serverData.invites;
   if (Array.isArray(serverData.anomalies)) state.cachedAnomalies = serverData.anomalies;
   if (Array.isArray(serverData.events)) state.cachedEvents = serverData.events;
@@ -112,10 +116,30 @@ export class QuotaManager {
     const outboxCount = readOutbox(this.dataDir, 1000).length;
     const nowMs = Date.now();
     const isOffline = Boolean(state.lastSyncError) && (!state.lastSuccessfulSyncAt || nowMs - Date.parse(state.lastSuccessfulSyncAt) > 60_000);
-    const decision = evaluateLocalDecision({ config, state, nowMs, isOffline });
+    const currentVersion = getCurrentPluginVersion();
+    const decision = evaluateLocalDecision({ config, state, nowMs, isOffline, pluginVersion: currentVersion });
     const policy = state.cachedPolicy
-      ? { ...state.cachedPolicy, resetReleasePolicy: normalizeResetReleasePolicy(state.cachedPolicy) }
+      ? {
+          ...state.cachedPolicy,
+          resetReleasePolicy: normalizeResetReleasePolicy(state.cachedPolicy),
+          updatePolicy: normalizeUpdatePolicy(state.cachedPolicy),
+        }
       : null;
+    const up = policy?.updatePolicy || normalizeUpdatePolicy(state.cachedPolicy);
+    const updateEnforcement = {
+      required: Boolean(
+        config.role !== 'master' &&
+        up.forceUpdate &&
+        up.minRequiredVersion &&
+        compareSemver(currentVersion, up.minRequiredVersion) < 0
+      ),
+      forceUpdate: Boolean(up.forceUpdate),
+      minRequiredVersion: up.minRequiredVersion || null,
+      currentVersion,
+      updateMessage: up.updateMessage || '',
+      pushedAt: up.pushedAt || null,
+      pushedBy: up.pushedBy || null,
+    };
     let poolState = null;
     if (state.cachedPoolState) {
       poolState = {};
@@ -124,6 +148,25 @@ export class QuotaManager {
         if (!p) continue;
         const win = computeBucketResetWindow(p, policy || {}, b, nowMs);
         const prevFree = p.freePool || {};
+        const poolRemPct = typeof p.remainingPct === 'number' && Number.isFinite(p.remainingPct)
+          ? p.remainingPct
+          : null;
+        const reserveFloorPct = Number(policy?.reserveFloorPct?.[b] ?? p.reserveFloorPct ?? 0);
+        const contributedTotalPct = Number(prevFree.contributedTotalPct || 0);
+        const contributedUsedPct = Number(prevFree.contributedUsedPct || 0);
+        const contributedRawRemainingPct = prevFree.contributedRawRemainingPct !== undefined
+          ? Math.max(0, Number(prevFree.contributedRawRemainingPct || 0))
+          : Math.max(0, Math.round((contributedTotalPct - contributedUsedPct) * 1000) / 1000);
+        const poolAboveFloor = poolRemPct === null
+          ? contributedRawRemainingPct
+          : Math.max(0, Math.round((poolRemPct - reserveFloorPct) * 1000) / 1000);
+        const contributedRemainingPct = Math.max(0, Math.min(contributedRawRemainingPct, poolAboveFloor));
+        const contributedActive = (policy?.mode || 'shared_pool') === 'shared_pool' && contributedRemainingPct > 0;
+        const resetWindowActive = win.freePoolActive;
+        const combinedActive = resetWindowActive || contributedActive;
+        const source = resetWindowActive
+          ? (contributedActive ? 'both' : 'reset_window')
+          : (contributedActive ? 'contributed' : 'none');
         const allocatedPct = win.inFreePoolWindow
           ? (typeof prevFree.allocatedPct === 'number' && prevFree.allocatedPct > 0
               ? prevFree.allocatedPct
@@ -134,12 +177,19 @@ export class QuotaManager {
           freePool: {
             ...prevFree,
             enabled: win.freePoolEnabled,
-            active: win.freePoolActive,
+            active: combinedActive,
+            resetWindowActive,
+            contributedActive,
+            source,
             hoursBeforeReset: win.freePoolHoursBeforeReset,
             msUntilReset: win.msUntilReset,
             allocatedPct,
-            remainingPct: win.freePoolActive ? win.freePoolRemainingPct : 0,
+            remainingPct: resetWindowActive ? win.freePoolRemainingPct : (contributedActive ? contributedRemainingPct : 0),
             usedPct: win.inFreePoolWindow ? (prevFree.usedPct || 0) : 0,
+            contributedTotalPct,
+            contributedUsedPct,
+            contributedRemainingPct,
+            contributedRawRemainingPct,
             includeReserveFloor: win.freePoolIncludeReserveFloor,
             allowZeroCapMembers: win.freePoolAllowZeroCapMembers,
             enteredAt: win.inFreePoolWindow ? (prevFree.enteredAt || null) : null,
@@ -153,13 +203,16 @@ export class QuotaManager {
       }
     }
     return {
-      pluginVersion: getCurrentPluginVersion(),
+      pluginVersion: currentVersion,
       configured: config.role !== 'unconfigured' && Boolean(config.workerUrl && config.token),
       config: summarizeConfigForModel(config),
       policy,
       poolState,
       masterFiveHour: config.role === 'master' ? buildMasterFiveHourView(state.usageSnapshot, poolState) : null,
       memberState: state.cachedMemberState,
+      peers: state.cachedPeers || [],
+      contributions: state.cachedContributions || [],
+      updateEnforcement,
       decision,
       members: config.role === 'master' ? (state.cachedMembers || []) : [],
       invites: config.role === 'master' ? (state.cachedInvites || []).map((inv) => ({
@@ -204,6 +257,10 @@ export class QuotaManager {
       reserveFloorPct: fullStatus.policy?.reserveFloorPct || null,
       offlinePolicy: fullStatus.policy?.offlinePolicy || null,
       resetReleasePolicy: fullStatus.policy?.resetReleasePolicy || null,
+      updatePolicy: fullStatus.policy?.updatePolicy || null,
+      updateEnforcement: fullStatus.updateEnforcement || null,
+      peers: fullStatus.peers || [],
+      recentContributions: (fullStatus.contributions || []).slice(0, 10),
       freePoolStatus: fullStatus.poolState
         ? {
             gemini: fullStatus.poolState.gemini?.freePool || null,
@@ -502,6 +559,57 @@ export class QuotaManager {
     };
   }
 
+  async contributeQuota({ bucket, targetType, targetMemberId, amountPct, note } = {}) {
+    const config = loadConfig(this.dataDir);
+    if (config.role === 'unconfigured' || !config.workerUrl || !config.token) {
+      throw new Error('请先在面板中创建或加入家庭组后再贡献或赠予额度。');
+    }
+    const client = createSyncClient(config);
+    const payload = {
+      bucket,
+      targetType,
+      amountPct,
+    };
+    if (targetType === 'member' && targetMemberId) {
+      payload.targetMemberId = String(targetMemberId).trim();
+    }
+    if (note !== undefined && String(note).trim() !== '') {
+      payload.note = String(note).trim().slice(0, 120);
+    }
+    const res = await client.contributeQuota(payload);
+    const state = loadState(this.dataDir);
+    applyServerStateSnapshot(state, res.state);
+    saveState(this.dataDir, state);
+    return {
+      contribution: res.contribution,
+      status: this.getLocalStatus(),
+    };
+  }
+
+  async pushUpdate({ minRequiredVersion, forceUpdate = true, updateMessage = '', useLatestRemote = false } = {}) {
+    const config = loadConfig(this.dataDir);
+    this._requireMaster(config);
+    const client = createSyncClient(config);
+    const payload = {
+      forceUpdate: Boolean(forceUpdate),
+      useLatestRemote: Boolean(useLatestRemote),
+    };
+    if (minRequiredVersion !== undefined && minRequiredVersion !== null && String(minRequiredVersion).trim() !== '') {
+      payload.minRequiredVersion = String(minRequiredVersion).trim();
+    }
+    if (updateMessage !== undefined) {
+      payload.updateMessage = String(updateMessage || '').trim().slice(0, 200);
+    }
+    const res = await client.pushUpdate(payload);
+    const state = loadState(this.dataDir);
+    applyServerStateSnapshot(state, res.state);
+    saveState(this.dataDir, state);
+    return {
+      updatePolicy: res.updatePolicy,
+      status: this.getLocalStatus(),
+    };
+  }
+
   async getAudit() {
     const config = loadConfig(this.dataDir);
     this._requireMaster(config);
@@ -534,6 +642,8 @@ export class QuotaManager {
     state.cachedPoolState = null;
     state.cachedDecision = null;
     state.cachedMembers = null;
+    state.cachedPeers = null;
+    state.cachedContributions = null;
     state.cachedInvites = null;
     state.cachedAnomalies = null;
     state.cachedEvents = null;
@@ -552,6 +662,21 @@ export class QuotaManager {
 
   async applyUpdate({ force = false } = {}) {
     const result = await applyHotUpdate({ dataDir: this.dataDir, force: Boolean(force), triggerMcpReload: true });
+    if (result?.updated) {
+      const config = loadConfig(this.dataDir);
+      if (config.role !== 'unconfigured' && config.workerUrl && config.token) {
+        try {
+          const client = createSyncClient(config);
+          await client.heartbeat({ status: 'active', clientVersion: result.newVersion }, 3000);
+          const fresh = await client.getState(4000);
+          const state = loadState(this.dataDir);
+          applyServerStateSnapshot(state, fresh);
+          saveState(this.dataDir, state);
+        } catch {
+          // non-fatal; next PreInvocation or sync will report new version
+        }
+      }
+    }
     const status = this.getLocalStatus();
     return { result, status };
   }

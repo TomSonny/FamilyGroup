@@ -12,12 +12,35 @@ function readPluginVersion() {
   } catch {
     // fallback below
   }
-  return '1.3.1';
+  return '1.3.2';
 }
 export function getCurrentPluginVersion() {
   return readPluginVersion();
 }
 export const PLUGIN_VERSION = readPluginVersion();
+
+export function compareSemver(a, b) {
+  const parse = (v) =>
+    String(v || '0.0.0')
+      .trim()
+      .replace(/^v/i, '')
+      .split('-')[0]
+      .split('.')
+      .map((n) => {
+        const parsed = parseInt(n, 10);
+        return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+      });
+  const pa = parse(a);
+  const pb = parse(b);
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i++) {
+    const da = pa[i] ?? 0;
+    const db = pb[i] ?? 0;
+    if (da > db) return 1;
+    if (da < db) return -1;
+  }
+  return 0;
+}
 
 export function resolveDataDir(argv = process.argv) {
   for (const arg of argv) {
@@ -114,6 +137,8 @@ export function defaultState() {
     cachedPoolState: null,
     cachedDecision: null,
     cachedMembers: null,
+    cachedPeers: null,
+    cachedContributions: null,
     cachedInvites: null,
     cachedAnomalies: null,
     cachedEvents: null,
