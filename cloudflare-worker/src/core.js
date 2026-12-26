@@ -92,9 +92,7 @@ function sanitizeResetReleasePolicyPatch(currentPolicy, patch) {
     noticeHoursBeforeReset: clampHours(patch.noticeHoursBeforeReset, base.noticeHoursBeforeReset),
     freePoolEnabled: patch.freePoolEnabled === undefined ? base.freePoolEnabled : Boolean(patch.freePoolEnabled),
     freePoolHoursBeforeReset: clampHours(patch.freePoolHoursBeforeReset, base.freePoolHoursBeforeReset),
-    freePoolIncludeReserveFloor: patch.freePoolIncludeReserveFloor === undefined
-      ? base.freePoolIncludeReserveFloor
-      : Boolean(patch.freePoolIncludeReserveFloor),
+    freePoolIncludeReserveFloor: true,
     freePoolAllowZeroCapMembers: patch.freePoolAllowZeroCapMembers === undefined
       ? base.freePoolAllowZeroCapMembers
       : Boolean(patch.freePoolAllowZeroCapMembers),
@@ -111,14 +109,14 @@ function sanitizeUpdatePolicyPatch(currentPolicy, patch, callerName, nowIso) {
     } else {
       const normalized = normalizeSemver(patch.minRequiredVersion);
       if (!normalized) {
-        return { ok: false, error: 'minRequiredVersion 必须为有效的三段版本号（如 1.3.2）。', code: 'INVALID_VERSION' };
+        return { ok: false, error: 'minRequiredVersion 必须为有效的三段版本号（如 1.3.3）。', code: 'INVALID_VERSION' };
       }
       minRequiredVersion = normalized;
     }
   }
   const forceUpdate = patch.forceUpdate === undefined ? base.forceUpdate : Boolean(patch.forceUpdate);
   if (forceUpdate && !minRequiredVersion) {
-    return { ok: false, error: '开启强制更新时必须指定最低版本号（如 1.3.2）。', code: 'MISSING_MIN_VERSION' };
+    return { ok: false, error: '开启强制更新时必须指定最低版本号（如 1.3.3）。', code: 'MISSING_MIN_VERSION' };
   }
   const updateMessage = patch.updateMessage === undefined
     ? base.updateMessage
@@ -274,7 +272,7 @@ function buildPoolView(state, nowMs = Date.now()) {
       pctPerCostUnit: p.pctPerCostUnit,
       calibratedSamples: p.calibratedSamples || 0,
       unattributedUsedPct: roundPct(p.unattributedUsedPct || 0),
-      reserveFloorPct: Number(state.policy?.reserveFloorPct?.[b] ?? 0),
+      reserveFloorPct: 0,
       freePool: {
         enabled: win.freePoolEnabled,
         active: combinedActive,
@@ -466,7 +464,12 @@ export class FamilyGroupController {
   }
 
   async loadState() {
-    return (await this.storage.get(STATE_KEY)) || null;
+    const state = (await this.storage.get(STATE_KEY)) || null;
+    if (state?.policy) {
+      // v1.3.3: migrate stored policies to zero reserve floor (100% real quota allocation).
+      state.policy.reserveFloorPct = { gemini: 0, thirdParty: 0 };
+    }
+    return state;
   }
 
   async saveState(state) {
@@ -502,7 +505,7 @@ export class FamilyGroupController {
     const pathname = url.pathname.replace(/\/+$/, '') || '/';
 
     if (method === 'GET' && pathname === '/healthz') {
-      return jsonResponse({ ok: true, service: 'family-quota-guard-sync', version: '1.3.2' });
+      return jsonResponse({ ok: true, service: 'family-quota-guard-sync', version: '1.3.3' });
     }
 
     // POST /api/families/init
@@ -634,14 +637,8 @@ export class FamilyGroupController {
     if (body.mode === 'individual' || body.mode === 'shared_pool') {
       state.policy.mode = body.mode;
     }
-    if (body.reserveFloorPct && typeof body.reserveFloorPct === 'object') {
-      if (body.reserveFloorPct.gemini !== undefined) {
-        state.policy.reserveFloorPct.gemini = clampPct(body.reserveFloorPct.gemini);
-      }
-      if (body.reserveFloorPct.thirdParty !== undefined) {
-        state.policy.reserveFloorPct.thirdParty = clampPct(body.reserveFloorPct.thirdParty);
-      }
-    }
+    // v1.3.3: reserve floor removed; 100% real quota is allocatable (ignore legacy body.reserveFloorPct).
+    state.policy.reserveFloorPct = { gemini: 0, thirdParty: 0 };
     if (body.offlinePolicy && typeof body.offlinePolicy === 'object') {
       if (['grace_strict', 'strict', 'cache_only'].includes(body.offlinePolicy.mode)) {
         state.policy.offlinePolicy.mode = body.offlinePolicy.mode;
@@ -1175,14 +1172,8 @@ export class FamilyGroupController {
     if (body.mode === 'shared_pool' || body.mode === 'individual') {
       state.policy.mode = body.mode;
     }
-    if (body.reserveFloorPct && typeof body.reserveFloorPct === 'object') {
-      if (body.reserveFloorPct.gemini !== undefined) {
-        state.policy.reserveFloorPct.gemini = clampPct(body.reserveFloorPct.gemini);
-      }
-      if (body.reserveFloorPct.thirdParty !== undefined) {
-        state.policy.reserveFloorPct.thirdParty = clampPct(body.reserveFloorPct.thirdParty);
-      }
-    }
+    // v1.3.3: reserve floor removed; always keep 0% so 100% of real quota is allocatable.
+    state.policy.reserveFloorPct = { gemini: 0, thirdParty: 0 };
     if (body.offlinePolicy && typeof body.offlinePolicy === 'object') {
       if (['grace_strict', 'strict', 'cache_only'].includes(body.offlinePolicy.mode)) {
         state.policy.offlinePolicy.mode = body.offlinePolicy.mode;
@@ -1213,7 +1204,7 @@ export class FamilyGroupController {
         id: generateId('evt'),
         type: 'policy_updated',
         memberId: caller.memberId,
-        message: `母号更新全局策略（模式=${state.policy.mode}，预留底线 G:${state.policy.reserveFloorPct.gemini}%/3P:${state.policy.reserveFloorPct.thirdParty}%，离线策略=${state.policy.offlinePolicy.mode}/${state.policy.offlinePolicy.graceMinutes}分钟，重置提醒=${rel.noticeHoursBeforeReset}h，自由池=${rel.freePoolEnabled ? `开启/${rel.freePoolHoursBeforeReset}h` : '关闭'}，强制更新=${up.forceUpdate ? `v${up.minRequiredVersion}` : '关闭'}）。`,
+        message: `母号更新全局策略（模式=${state.policy.mode}，100%真实额度全额分配，离线策略=${state.policy.offlinePolicy.mode}/${state.policy.offlinePolicy.graceMinutes}分钟，重置提醒=${rel.noticeHoursBeforeReset}h，自由池=${rel.freePoolEnabled ? `开启/${rel.freePoolHoursBeforeReset}h` : '关闭'}，强制更新=${up.forceUpdate ? `v${up.minRequiredVersion}` : '关闭'}）。`,
         timestamp: nowIso,
       },
       100
@@ -1366,7 +1357,7 @@ export class FamilyGroupController {
       if (latest.ok && latest.remoteVersion) {
         minRequiredVersion = latest.remoteVersion;
       } else if (!minRequiredVersion) {
-        minRequiredVersion = normalizeSemver(caller.clientVersion) || '1.3.2';
+        minRequiredVersion = normalizeSemver(caller.clientVersion) || '1.3.3';
       }
     }
 

@@ -76,9 +76,7 @@ export function normalizeResetReleasePolicy(policy) {
       ? DEFAULT_RESET_RELEASE_POLICY.freePoolEnabled
       : Boolean(raw.freePoolEnabled),
     freePoolHoursBeforeReset: clampHours(raw.freePoolHoursBeforeReset, DEFAULT_RESET_RELEASE_POLICY.freePoolHoursBeforeReset),
-    freePoolIncludeReserveFloor: raw.freePoolIncludeReserveFloor === undefined
-      ? DEFAULT_RESET_RELEASE_POLICY.freePoolIncludeReserveFloor
-      : Boolean(raw.freePoolIncludeReserveFloor),
+    freePoolIncludeReserveFloor: true,
     freePoolAllowZeroCapMembers: raw.freePoolAllowZeroCapMembers === undefined
       ? DEFAULT_RESET_RELEASE_POLICY.freePoolAllowZeroCapMembers
       : Boolean(raw.freePoolAllowZeroCapMembers),
@@ -118,16 +116,11 @@ export function computeBucketResetWindow(poolBucket, policy, bucket, nowMs = Dat
     typeof poolBucket?.remainingPct === 'number' && Number.isFinite(poolBucket.remainingPct)
       ? Math.max(0, Math.min(100, Math.round(poolBucket.remainingPct * 1000) / 1000))
       : null;
-  const reserveFloorPct = Number(policy?.reserveFloorPct?.[bucket] ?? 0);
   let freePoolRemainingPct = 0;
   if (inFreePoolWindow) {
-    if (poolRemainingPct === null) {
-      freePoolRemainingPct = null;
-    } else if (rel.freePoolIncludeReserveFloor) {
-      freePoolRemainingPct = Math.round(Math.max(0, poolRemainingPct) * 1000) / 1000;
-    } else {
-      freePoolRemainingPct = Math.round(Math.max(0, poolRemainingPct - reserveFloorPct) * 1000) / 1000;
-    }
+    freePoolRemainingPct = poolRemainingPct === null
+      ? null
+      : Math.round(Math.max(0, poolRemainingPct) * 1000) / 1000;
   }
   const freePoolActive = inFreePoolWindow && (freePoolRemainingPct === null || freePoolRemainingPct > 0);
   return {
@@ -198,7 +191,7 @@ export function evaluateLocalDecision({ config, state, modelName, bucket, nowMs 
   const localVersion = pluginVersion || getCurrentPluginVersion();
   const policy = state?.policy || state?.cachedPolicy || {
     mode: 'shared_pool',
-    reserveFloorPct: { gemini: 20, thirdParty: 20 },
+    reserveFloorPct: { gemini: 0, thirdParty: 0 },
     offlinePolicy: { mode: 'grace_strict', graceMinutes: 10 },
     resetReleasePolicy: { ...DEFAULT_RESET_RELEASE_POLICY },
     updatePolicy: { ...DEFAULT_UPDATE_POLICY },
@@ -352,22 +345,15 @@ export function evaluateLocalDecision({ config, state, modelName, bucket, nowMs 
     }
     const usedPct = clampPct(baseUsed + estimatedExtraPct);
     const personalUsedPct = clampPct(basePersonal + estimatedExtraPct);
-    const reserveFloorPct = Number(policy.reserveFloorPct?.[b] ?? 0);
+    const reserveFloorPct = 0;
     const win = computeBucketResetWindow(poolBucket, policy, b, nowMs);
 
     const fpMeta = poolBucket.freePool || {};
     const contribRawRem = Math.max(0, Number(fpMeta.contributedRawRemainingPct ?? 0));
-    const contribPoolAboveFloor = poolRemainingPct === null
+    const contribRem = poolRemainingPct === null
       ? contribRawRem
-      : Math.max(0, poolRemainingPct - reserveFloorPct);
-    const contribRem = Math.max(0, Math.min(contribRawRem, contribPoolAboveFloor));
+      : Math.max(0, Math.min(contribRawRem, Math.max(0, poolRemainingPct)));
     const contribActive = policy.mode === 'shared_pool' && contribRem > 0;
-    const isReserveFloorHit =
-      policy.mode === 'shared_pool' &&
-      config.role !== 'master' &&
-      poolRemainingPct !== null &&
-      reserveFloorPct > 0 &&
-      poolRemainingPct <= reserveFloorPct;
     const pendingOverflow = typeof limitPct === 'number' && Number.isFinite(limitPct)
       ? Math.max(0, personalUsedPct - limitPct)
       : 0;
@@ -428,24 +414,7 @@ export function evaluateLocalDecision({ config, state, modelName, bucket, nowMs 
           graceRemainingMinutes,
         };
       } else if (policy.mode === 'shared_pool' && contribRawRem > 0) {
-        if (isReserveFloorHit) {
-          res = {
-            allowed: false,
-            code: 'RESERVE_FLOOR_REACHED',
-            reason: `⛔ Family Quota Guard：共享家庭池 ${BUCKET_LABELS[b]} 剩余 ${poolRemainingPct.toFixed(1)}% 已触及母号预留底线 ${reserveFloorPct.toFixed(1)}%（重置时间：${formatReset(poolBucket.cycleResetTime)}），子成员已暂停消耗。`,
-            bucket: b,
-            usedPct,
-            personalUsedPct,
-            limitPct,
-            poolRemainingPct,
-            reserveFloorPct,
-            freePoolActive: false,
-            freePoolSource: 'none',
-            freePoolRemainingPct: 0,
-            inOfflineGrace,
-            graceRemainingMinutes,
-          };
-        } else if (contribRem > 0 && pendingOverflow < contribRem) {
+        if (contribRem > 0 && pendingOverflow < contribRem) {
           res = {
             allowed: true,
             code: inOfflineGrace ? 'OK_OFFLINE_GRACE' : 'OK_FREE_POOL',
@@ -517,23 +486,6 @@ export function evaluateLocalDecision({ config, state, modelName, bucket, nowMs 
               graceRemainingMinutes,
             };
       }
-    } else if (isReserveFloorHit) {
-      res = {
-        allowed: false,
-        code: 'RESERVE_FLOOR_REACHED',
-        reason: `⛔ Family Quota Guard：共享家庭池 ${BUCKET_LABELS[b]} 剩余 ${poolRemainingPct.toFixed(1)}% 已触及母号预留底线 ${reserveFloorPct.toFixed(1)}%（重置时间：${formatReset(poolBucket.cycleResetTime)}），子成员已暂停消耗。`,
-        bucket: b,
-        usedPct,
-        personalUsedPct,
-        limitPct: limitPct ?? null,
-        poolRemainingPct,
-        reserveFloorPct,
-        freePoolActive: false,
-        freePoolSource: 'none',
-        freePoolRemainingPct: 0,
-        inOfflineGrace,
-        graceRemainingMinutes,
-      };
     } else {
       res = {
         allowed: true,

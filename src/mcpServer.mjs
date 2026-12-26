@@ -103,7 +103,7 @@ export function createQuotaMcpServer() {
     'quota_status',
     {
       title: 'Get Family Quota Status',
-      description: '查看当前家庭组周额度同步状态、本人（或母号视角下全部成员）用量、阈值、预留底线与离线宽限状态。',
+      description: '查看当前家庭组周额度同步状态、本人（或母号视角下全部成员）用量、阈值、分配汇总与离线宽限状态（无预留底线，100% 真实额度全额分配）。',
       inputSchema: {},
     },
     async () => {
@@ -145,8 +145,8 @@ export function createQuotaMcpServer() {
         familyName: z.string().optional().default('我的家庭组'),
         displayName: z.string().optional().default('母号管理员'),
         mode: z.enum(['shared_pool', 'individual']).optional().default('shared_pool'),
-        geminiReserveFloorPct: z.number().min(0).max(100).optional().default(20),
-        thirdPartyReserveFloorPct: z.number().min(0).max(100).optional().default(20),
+        geminiReserveFloorPct: z.number().min(0).max(100).optional().default(0).describe('已废弃（v1.3.3 起取消预留底线，恒为 0%）'),
+        thirdPartyReserveFloorPct: z.number().min(0).max(100).optional().default(0).describe('已废弃（v1.3.3 起取消预留底线，恒为 0%）'),
         offlineMode: z.enum(['grace_strict', 'strict', 'cache_only']).optional().default('grace_strict'),
         graceMinutes: z.number().min(0).max(1440).optional().default(10),
         bootstrapSecret: z.string().optional(),
@@ -249,7 +249,7 @@ export function createQuotaMcpServer() {
     'quota_update_policy',
     {
       title: 'Update Family Policy',
-      description: '母号修改全局策略：切换共享池/独立额度模式、设置预留底线 %、设置离线宽限策略与时间。',
+      description: '母号修改全局策略：切换共享池/独立额度模式、设置离线宽限策略与时间、重置释放与强制更新策略（v1.3.3 起已取消预留底线，100% 真实额度全额分配）。',
       inputSchema: {
         familyName: z.string().optional(),
         mode: z.enum(['shared_pool', 'individual']).optional(),
@@ -344,7 +344,7 @@ export function createQuotaMcpServer() {
       title: 'Push Mandatory Hot Update',
       description: '母号推送热更新版本并可开启强制更新后使用：低于 minRequiredVersion 的子成员会被拦截（UPDATE_REQUIRED）直至热更新完成。',
       inputSchema: {
-        minRequiredVersion: z.string().optional().describe('要求的最低插件版本号（如 1.3.2）；留空且开启 forceUpdate 时将自动取远端最新版'),
+        minRequiredVersion: z.string().optional().describe('要求的最低插件版本号（如 1.3.3）；留空且开启 forceUpdate 时将自动取远端最新版'),
         forceUpdate: z.boolean().optional().default(true).describe('是否开启强制更新后使用'),
         updateMessage: z.string().max(200).optional().describe('向成员展示的更新说明'),
         useLatestRemote: z.boolean().optional().default(false).describe('是否自动读取 GitHub 仓库最新版本号作为目标版本'),

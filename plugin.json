@@ -1,10 +1,10 @@
 {
   "name": "family-quota-guard",
   "displayName": "Family Quota Guard",
-  "version": "1.3.2",
+  "version": "1.3.3",
   "homepage": "https://github.com/TomSonny/FamilyGroup",
   "repository": "https://github.com/TomSonny/FamilyGroup",
-  "description": "家庭组周额度同步与管控插件：通过 Cloudflare Worker 免费套餐 24h 同步共享周额度（支持 Gemini 与 Claude/GPT 双桶及独立额度模式），支持母号预留底线、成员阈值限额、离线宽限严格拦截与可视化控制台。",
+  "description": "家庭组周额度同步与管控插件：通过 Cloudflare Worker 免费套餐 24h 同步共享周额度（支持 Gemini 与 Claude/GPT 双桶及独立额度模式），无预留底线、100% 真实额度全额分配，支持成员阈值限额、额度贡献与定向赠予、强制热更新与可视化控制台。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "打开 Family Quota Guard 面板查看家庭组周额度与成员用量",

@@ -19,8 +19,8 @@ export const DEFAULT_UPDATE_POLICY = {
 export const DEFAULT_POLICY = {
   mode: 'shared_pool', // 'shared_pool' | 'individual'
   reserveFloorPct: {
-    gemini: 20,
-    thirdParty: 20,
+    gemini: 0,
+    thirdParty: 0,
   },
   offlinePolicy: {
     mode: 'grace_strict', // 'grace_strict' | 'strict' | 'cache_only'
@@ -114,9 +114,7 @@ export function normalizeResetReleasePolicy(policy) {
       ? DEFAULT_RESET_RELEASE_POLICY.freePoolEnabled
       : Boolean(raw.freePoolEnabled),
     freePoolHoursBeforeReset: clampHours(raw.freePoolHoursBeforeReset, DEFAULT_RESET_RELEASE_POLICY.freePoolHoursBeforeReset),
-    freePoolIncludeReserveFloor: raw.freePoolIncludeReserveFloor === undefined
-      ? DEFAULT_RESET_RELEASE_POLICY.freePoolIncludeReserveFloor
-      : Boolean(raw.freePoolIncludeReserveFloor),
+    freePoolIncludeReserveFloor: true,
     freePoolAllowZeroCapMembers: raw.freePoolAllowZeroCapMembers === undefined
       ? DEFAULT_RESET_RELEASE_POLICY.freePoolAllowZeroCapMembers
       : Boolean(raw.freePoolAllowZeroCapMembers),
@@ -280,16 +278,9 @@ export function computeBucketResetWindow(poolBucket, policy, bucket, nowMs = Dat
     typeof poolBucket?.remainingFraction === 'number' && Number.isFinite(poolBucket.remainingFraction)
       ? roundPct(poolBucket.remainingFraction * 100)
       : null;
-  const reserveFloorPct = Number(policy?.reserveFloorPct?.[bucket] ?? 0);
   let freePoolRemainingPct = 0;
   if (inFreePoolWindow) {
-    if (poolRemainingPct === null) {
-      freePoolRemainingPct = null;
-    } else if (rel.freePoolIncludeReserveFloor) {
-      freePoolRemainingPct = roundPct(Math.max(0, poolRemainingPct));
-    } else {
-      freePoolRemainingPct = roundPct(Math.max(0, poolRemainingPct - reserveFloorPct));
-    }
+    freePoolRemainingPct = poolRemainingPct === null ? null : roundPct(Math.max(0, poolRemainingPct));
   }
   const freePoolActive = inFreePoolWindow && (freePoolRemainingPct === null || freePoolRemainingPct > 0);
   return {
@@ -318,12 +309,9 @@ export function latchFreePoolWindow(state, bucket, nowIso, preDropRemainingFract
     typeof preDropRemainingFraction === 'number' && Number.isFinite(preDropRemainingFraction)
       ? preDropRemainingFraction
       : poolBucket.remainingFraction;
-  const reserveFloorPct = Number(state.policy?.reserveFloorPct?.[bucket] ?? 0);
   const allocatedPct =
     typeof baseRemFrac === 'number' && Number.isFinite(baseRemFrac)
-      ? (win.freePoolIncludeReserveFloor
-          ? roundPct(Math.max(0, baseRemFrac * 100))
-          : roundPct(Math.max(0, baseRemFrac * 100 - reserveFloorPct)))
+      ? roundPct(Math.max(0, baseRemFrac * 100))
       : null;
   if (allocatedPct !== null && allocatedPct <= 0) return false;
 
@@ -381,13 +369,9 @@ export function getContributedFreePoolStatus(state, bucket) {
   const poolRemPct = typeof p.remainingFraction === 'number' && Number.isFinite(p.remainingFraction)
     ? roundPct(p.remainingFraction * 100)
     : null;
-  const reserveFloorPct = Number(state.policy?.reserveFloorPct?.[bucket] ?? 0);
-  const poolAboveFloor = poolRemPct === null
-    ? rawRemainingPct
-    : Math.max(0, roundPct(poolRemPct - reserveFloorPct));
   const remainingPct = poolRemPct === null
     ? rawRemainingPct
-    : roundPct(Math.min(rawRemainingPct, poolAboveFloor));
+    : roundPct(Math.min(rawRemainingPct, Math.max(0, poolRemPct)));
   const active = (state.policy?.mode || 'shared_pool') === 'shared_pool' && remainingPct > 0;
   return {
     totalPct,
@@ -1280,7 +1264,7 @@ export function evaluateMemberDecision(
     const poolRemainingPct = typeof poolBucket.remainingFraction === 'number'
       ? roundPct(poolBucket.remainingFraction * 100)
       : null;
-    const reserveFloorPct = Number(policy.reserveFloorPct?.[b] ?? 0);
+    const reserveFloorPct = 0;
     const win = computeBucketResetWindow(poolBucket, policy, b, nowMs);
     const contribFp = getContributedFreePoolStatus(state, b);
     const contribAvailAfterPending = Math.max(0, roundPct(contribFp.remainingPct - pendingOverflow));
@@ -1297,12 +1281,6 @@ export function evaluateMemberDecision(
       : (contribFp.active ? contribFp.remainingPct : 0);
 
     const enforceOnThisMember = member.role !== 'master' || Boolean(policy.allowMasterSelfBlock);
-    const isReserveFloorHit =
-      policy.mode === 'shared_pool' &&
-      member.role !== 'master' &&
-      poolRemainingPct !== null &&
-      reserveFloorPct > 0 &&
-      poolRemainingPct <= reserveFloorPct;
 
     if (enforceOnThisMember) {
       if (member.paused) {
@@ -1337,12 +1315,7 @@ export function evaluateMemberDecision(
           bucketReason = `母号已禁止成员「${member.displayName}」使用 ${BUCKET_LABELS[b]}（上限 0%）。`;
           freePoolActive = false;
         } else if (policy.mode === 'shared_pool' && contribFp.rawRemainingPct > 0) {
-          if (isReserveFloorHit) {
-            bucketBlocked = true;
-            bucketCode = 'RESERVE_FLOOR_REACHED';
-            bucketReason = `共享家庭池 ${BUCKET_LABELS[b]} 剩余 ${poolRemainingPct.toFixed(1)}% 已触及母号预留底线 ${reserveFloorPct.toFixed(1)}%，子成员已暂停消耗（重置时间：${formatResetTime(poolBucket.cycleResetTime)}）。`;
-            freePoolActive = false;
-          } else if (contribFp.remainingPct > 0 && pendingOverflow < contribFp.remainingPct) {
+          if (contribFp.remainingPct > 0 && pendingOverflow < contribFp.remainingPct) {
             bucketBlocked = false;
             bucketCode = 'OK_FREE_POOL';
             bucketReason = '';
@@ -1367,11 +1340,6 @@ export function evaluateMemberDecision(
           }
           freePoolActive = false;
         }
-      } else if (isReserveFloorHit) {
-        bucketBlocked = true;
-        bucketCode = 'RESERVE_FLOOR_REACHED';
-        bucketReason = `共享家庭池 ${BUCKET_LABELS[b]} 剩余 ${poolRemainingPct.toFixed(1)}% 已触及母号预留底线 ${reserveFloorPct.toFixed(1)}%，子成员已暂停消耗（重置时间：${formatResetTime(poolBucket.cycleResetTime)}）。`;
-        freePoolActive = false;
       }
     }
 

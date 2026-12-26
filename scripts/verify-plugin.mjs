@@ -255,6 +255,10 @@ async function main() {
     assert.ok(html.includes('quota_app_push_update'), 'dist/dashboard.html missing quota_app_push_update');
     assert.ok(html.includes('contrib-range'), 'dist/dashboard.html missing contrib-range');
     assert.ok(html.includes('push-force-update'), 'dist/dashboard.html missing push-force-update');
+    assert.ok(!html.includes('m-floor-gemini'), 'dist/dashboard.html should not contain m-floor-gemini');
+    assert.ok(!html.includes('p-floor-g'), 'dist/dashboard.html should not contain p-floor-g');
+    assert.ok(!html.includes('p-freepool-floor'), 'dist/dashboard.html should not contain p-freepool-floor');
+    assert.ok(html.includes('100%'), 'dist/dashboard.html missing 100% real quota label');
     assert.ok(
       /共享自由额度池|\\u5171\\u4eab\\u81ea\\u7531\\u989d\\u5ea6\\u6c60/i.test(html),
       'dist/dashboard.html missing Shared Free Quota Pool label'
@@ -508,7 +512,7 @@ async function main() {
       const allowResumed = await runHook('PreInvocation', { conversationId: 'c5', invocationNum: 0, modelName: 'gemini-4-neon' }, memberDataDir);
       assert.deepEqual(allowResumed.parsed, {});
 
-      // 5f. Reserve Floor breached (pool drops to 18% <= floor 20%): Member blocked, Master allowed!
+      // 5f. Reserve floor removed (v1.3.3): legacy reserveFloorPct=20 normalized to 0%, so 18% remaining allows Member A!
       await api(mock.url, '/api/families/fam_e2e/report', {
         method: 'POST',
         token: masterToken,
@@ -520,9 +524,8 @@ async function main() {
       const stFloor = JSON.parse(fs.readFileSync(path.join(memberDataDir, 'state.json'), 'utf8'));
       stFloor.lastSuccessfulSyncAt = new Date(Date.now() - 60_000).toISOString();
       fs.writeFileSync(path.join(memberDataDir, 'state.json'), JSON.stringify(stFloor));
-      const blockFloor = await runHook('PreInvocation', { conversationId: 'c6', invocationNum: 0, modelName: 'gemini-4-neon' }, memberDataDir);
-      assert.equal(blockFloor.parsed.terminationBehavior, 'terminate');
-      assert.ok(blockFloor.parsed.injectSteps[0].errorMessage.userMessage.includes('预留底线'));
+      const allowNoFloor = await runHook('PreInvocation', { conversationId: 'c6', invocationNum: 0, modelName: 'gemini-4-neon' }, memberDataDir);
+      assert.deepEqual(allowNoFloor.parsed, {}, 'v1.3.3 must not block member on reserve floor when personal cap still has headroom');
       const allowMaster = await runHook('PreInvocation', { conversationId: 'c7', invocationNum: 0, modelName: 'gemini-4-neon' }, masterDataDir);
       assert.deepEqual(allowMaster.parsed, {});
 
@@ -1546,7 +1549,7 @@ async function main() {
       assert.equal(authPaused.data.code, 'MEMBER_PAUSED');
       await api(fpMock.url, `/api/families/fam_fp/members/${fpIdA}`, { method: 'PATCH', token: fpMasterTok, body: { paused: false } });
 
-      // 6. freePoolIncludeReserveFloor: false deactivates Free Pool when 18% <= floor 20%
+      // 6. Legacy freePoolIncludeReserveFloor: false is normalized to true (v1.3.3: 100% real pool released, no floor block)
       await api(fpMock.url, '/api/families/fam_fp/policy', {
         method: 'PATCH',
         token: fpMasterTok,
@@ -1557,27 +1560,11 @@ async function main() {
         token: fpTokA,
         body: { modelName: 'claude-opus-5.5' },
       });
-      assert.equal(authNoFloorCapped.data.allowed, false);
-      assert.equal(authNoFloorCapped.data.code, 'MEMBER_LIMIT_EXCEEDED');
-      assert.equal(authNoFloorCapped.data.poolState.thirdParty.freePool.active, false);
-      // With spare personal limit (80%), Member A hits RESERVE_FLOOR_REACHED (18% <= 20%)
-      await api(fpMock.url, `/api/families/fam_fp/members/${fpIdA}`, {
-        method: 'PATCH',
-        token: fpMasterTok,
-        body: { thirdPartyWeeklyLimitPct: 80 },
-      });
-      const authNoFloor = await api(fpMock.url, '/api/families/fam_fp/authorize', {
-        method: 'POST',
-        token: fpTokA,
-        body: { modelName: 'claude-opus-5.5' },
-      });
-      assert.equal(authNoFloor.data.allowed, false);
-      assert.equal(authNoFloor.data.code, 'RESERVE_FLOOR_REACHED');
-      await api(fpMock.url, `/api/families/fam_fp/members/${fpIdA}`, {
-        method: 'PATCH',
-        token: fpMasterTok,
-        body: { thirdPartyWeeklyLimitPct: 50 },
-      });
+      assert.equal(authNoFloorCapped.data.allowed, true);
+      assert.equal(authNoFloorCapped.data.code, 'OK_FREE_POOL');
+      assert.equal(authNoFloorCapped.data.poolState.thirdParty.freePool.active, true);
+      assert.equal(authNoFloorCapped.data.poolState.thirdParty.freePool.remainingPct, 18);
+      assert.equal(authNoFloorCapped.data.policy.reserveFloorPct.thirdParty, 0);
       await api(fpMock.url, '/api/families/fam_fp/policy', {
         method: 'PATCH',
         token: fpMasterTok,
@@ -1854,17 +1841,18 @@ async function main() {
       assert.equal(cRep.data.memberState.usage.gemini.freePoolUsedPct, 4);
       assert.equal(cRep.data.memberState.usage.gemini.personalUsedPct, 10);
 
-      // Reserve floor protection: when pool drops to 18% (<= 20%), contributed pool MUST NOT bypass floor
+      // v1.3.3: no reserve floor — even at 18% pool remaining (legacy reserveFloorPct=20 ignored), contributed pool stays usable!
       const ctRawFloor = await ctMock.storage.get('family_state_v1');
       ctRawFloor.pool.gemini.remainingFraction = 0.18;
       await ctMock.storage.put('family_state_v1', ctRawFloor);
-      const cFloorBlock = await api(ctMock.url, '/api/families/fam_ct/authorize', {
+      const cLowPoolAllow = await api(ctMock.url, '/api/families/fam_ct/authorize', {
         method: 'POST',
         token: ctC.token,
-        body: { modelName: 'gemini-4-neon', hookVersion: '1.3.2' },
+        body: { modelName: 'gemini-4-neon', hookVersion: '1.3.3' },
       });
-      assert.equal(cFloorBlock.data.allowed, false);
-      assert.equal(cFloorBlock.data.code, 'RESERVE_FLOOR_REACHED');
+      assert.equal(cLowPoolAllow.data.allowed, true);
+      assert.equal(cLowPoolAllow.data.code, 'OK_FREE_POOL');
+      assert.equal(cLowPoolAllow.data.policy.reserveFloorPct.gemini, 0);
       // Restore pool remaining to 0.66
       ctRawFloor.pool.gemini.remainingFraction = 0.66;
       await ctMock.storage.put('family_state_v1', ctRawFloor);
@@ -1936,6 +1924,9 @@ async function main() {
       });
       assert.equal(mGift.contribution.amountPct, 5);
       assert.equal(mGift.status.poolState.gemini.freePool.contributedActive, true, 'QuotaManager must preserve contributedActive outside 4h window');
+      assert.equal(mGift.status.allocationSummary.gemini.allocatedPct, 131, 'allocationSummary sums finite member caps (30+91+10)');
+      assert.equal(mGift.status.allocationSummary.gemini.overAllocatedPct, 31);
+      assert.equal(mGift.status.allocationSummary.gemini.unlimitedCount, 2, 'master + unlimited member');
 
       // individual mode rejects contribute
       await api(ctMock.url, '/api/families/fam_ct/policy', { method: 'PATCH', token: ctMasterTok, body: { mode: 'individual' } });
@@ -2027,15 +2018,15 @@ async function main() {
       assert.equal(upgradedAuth.data.memberState.legacyForceUpdateShim, undefined);
       assert.equal(upgradedAuth.data.memberState.updateRequired, false);
 
-      // Master pushes future v1.3.3 -> local v1.3.2 hook blocks with UPDATE_REQUIRED without legacy shim,
+      // Master pushes future v1.3.4 -> local v1.3.3 hook blocks with UPDATE_REQUIRED without legacy shim,
       // PreToolUse still exempts quota_hot_update and quota_open_dashboard while denying other tools
       await api(upMock.url, '/api/families/fam_up/updates/push', {
         method: 'POST', token: upMasterTok,
-        body: { minRequiredVersion: '1.3.3', forceUpdate: true, updateMessage: '未来版本' },
+        body: { minRequiredVersion: '1.3.4', forceUpdate: true, updateMessage: '未来版本' },
       });
       const futureAuth = await api(upMock.url, '/api/families/fam_up/authorize', {
         method: 'POST', token: upMemTok,
-        body: { modelName: 'gemini-4-neon', hookVersion: '1.3.2' },
+        body: { modelName: 'gemini-4-neon', hookVersion: '1.3.3' },
       });
       assert.equal(futureAuth.data.allowed, false);
       assert.equal(futureAuth.data.code, 'UPDATE_REQUIRED');
@@ -2056,7 +2047,7 @@ async function main() {
       const preUpBlock = await runHook('PreInvocation', { conversationId: 'conv-up', invocationNum: 0, modelName: 'gemini-4-neon' }, upDataDir);
       assertStrictPreInvocationSchema(preUpBlock.parsed);
       assert.equal(preUpBlock.parsed.terminationBehavior, 'terminate');
-      assert.ok(preUpBlock.parsed.injectSteps[0].errorMessage.userMessage.includes('1.3.3'));
+      assert.ok(preUpBlock.parsed.injectSteps[0].errorMessage.userMessage.includes('1.3.4'));
 
       const toolOther = await runHook('PreToolUse', { toolCall: { name: 'run_command', args: {} } }, upDataDir);
       assert.equal(toolOther.parsed.decision, 'deny');
@@ -2066,7 +2057,7 @@ async function main() {
       // Clearing forceUpdate immediately unblocks
       await api(upMock.url, '/api/families/fam_up/updates/push', {
         method: 'POST', token: upMasterTok,
-        body: { minRequiredVersion: '1.3.3', forceUpdate: false },
+        body: { minRequiredVersion: '1.3.4', forceUpdate: false },
       });
       const clearedAuth = await api(upMock.url, '/api/families/fam_up/authorize', {
         method: 'POST', token: upMemTok,

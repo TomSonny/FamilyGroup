@@ -1,11 +1,11 @@
 ---
 name: family-quota-guard
-description: 管理 Google 家庭组周额度同步、母号阈值限额、预留底线、邀请令牌与离线宽限策略。当用户需要打开 Family Quota Guard 面板、部署 Cloudflare Worker 同步后端、初始化母号、加入家庭组、查看成员用量或排查额度拦截时激活。
+description: 管理 Google 家庭组周额度同步、母号阈值限额、额度分配、邀请令牌与离线宽限策略。当用户需要打开 Family Quota Guard 面板、部署 Cloudflare Worker 同步后端、初始化母号、加入家庭组、查看成员用量或排查额度拦截时激活。
 ---
 
 # Family Quota Guard 使用与运维指南
 
-本插件通过 **Cloudflare Worker（SQLite Durable Objects，免费套餐可用）** 实时同步 Google 家庭组周额度，并通过 Antigravity 生命周期 Hooks（`PreInvocation` / `PreToolUse` / `PostInvocation` / `Stop`）在成员达到阈值、触及母号预留底线或离线超时时自动阻断继续消耗。
+本插件通过 **Cloudflare Worker（SQLite Durable Objects，免费套餐可用）** 实时同步 Google 家庭组周额度，并通过 Antigravity 生命周期 Hooks（`PreInvocation` / `PreToolUse` / `PostInvocation` / `Stop`）在成员达到阈值、需要强制更新或离线超时时自动阻断继续消耗（v1.3.3 起已取消预留底线，100% 真实额度全额分配）。
 
 ## 1. 常用 MCP 工具
 
@@ -18,7 +18,7 @@ description: 管理 Google 家庭组周额度同步、母号阈值限额、预�
 - `quota_join_family`：成员凭 `fqg1:...` 加入令牌加入家庭组。
 - `quota_create_invite`：母号生成邀请码（完整的 `fqg1:...` 令牌在面板「邀请与成员包」页查看和复制）。
 - `quota_manage_member`：母号调整成员 Gemini / Claude(3P) 周额度阈值（`0` = 禁止使用，`null` = 不限）、暂停/恢复、重置用量或移除成员。
-- `quota_update_policy`：母号切换 `shared_pool` / `individual` 模式、修改预留底线 %、离线宽限策略以及 `resetReleasePolicy`（重置前消息提醒与共享自由额度池规则）。
+- `quota_update_policy`：母号切换 `shared_pool` / `individual` 模式、修改离线宽限策略以及 `resetReleasePolicy`（重置前消息提醒与共享自由额度池规则）和 `updatePolicy`（强制更新版本）。
 - `quota_arbitrate_unattributed`：母号手动仲裁未归因额度，将指定额度桶的未归因消耗平摊给家庭组成员（支持部分平摊、排除母号、指定成员列表与审计备注）。
 - `quota_contribute_quota`：成员或母号在共享池模式下将当前剩余周额度贡献至「共享自由额度池」或定向赠予给指定家庭成员（仅本周期有效，精确到 `0.01%`）。
 - `quota_push_update`：母号推送目标版本并开启「强制更新后使用」（低版本成员含 v1.3.1 旧版将被拦截直至完成一键热更新）。

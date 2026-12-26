@@ -29,7 +29,7 @@
 
 ## 健康检查
 
-浏览器或终端访问 `https://<你的worker域名>/healthz`，返回 `{"ok":true,"service":"family-quota-guard-sync","version":"1.3.2"}` 即部署成功。
+浏览器或终端访问 `https://<你的worker域名>/healthz`，返回 `{"ok":true,"service":"family-quota-guard-sync","version":"1.3.3"}` 即部署成功。
 
 ## 关键接口
 

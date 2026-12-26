@@ -103,6 +103,38 @@ function buildMasterFiveHourView(localUsageSnapshot, poolState) {
   return out;
 }
 
+function buildAllocationSummary(members = []) {
+  const out = {};
+  for (const b of ['gemini', 'thirdParty']) {
+    let allocatedPct = 0;
+    let effectiveAllocatedPct = 0;
+    let unlimitedCount = 0;
+    for (const m of members) {
+      const base = m?.limits?.[b];
+      const eff = m?.effectiveLimits && m.effectiveLimits[b] !== undefined ? m.effectiveLimits[b] : base;
+      if (base === null || base === undefined || !Number.isFinite(Number(base))) {
+        unlimitedCount += 1;
+      } else {
+        allocatedPct += Number(base);
+      }
+      if (eff !== null && eff !== undefined && Number.isFinite(Number(eff))) {
+        effectiveAllocatedPct += Number(eff);
+      }
+    }
+    allocatedPct = Math.round(allocatedPct * 100) / 100;
+    effectiveAllocatedPct = Math.round(effectiveAllocatedPct * 100) / 100;
+    out[b] = {
+      allocatedPct,
+      effectiveAllocatedPct,
+      unallocatedPct: unlimitedCount > 0 ? null : Math.max(0, Math.round((100 - allocatedPct) * 100) / 100),
+      overAllocatedPct: allocatedPct > 100 ? Math.round((allocatedPct - 100) * 100) / 100 : 0,
+      unlimitedCount,
+      memberCount: members.length,
+    };
+  }
+  return out;
+}
+
 export class QuotaManager {
   constructor(dataDir = resolveDataDir()) {
     this.dataDir = dataDir;
@@ -121,6 +153,7 @@ export class QuotaManager {
     const policy = state.cachedPolicy
       ? {
           ...state.cachedPolicy,
+          reserveFloorPct: { gemini: 0, thirdParty: 0 },
           resetReleasePolicy: normalizeResetReleasePolicy(state.cachedPolicy),
           updatePolicy: normalizeUpdatePolicy(state.cachedPolicy),
         }
@@ -151,16 +184,14 @@ export class QuotaManager {
         const poolRemPct = typeof p.remainingPct === 'number' && Number.isFinite(p.remainingPct)
           ? p.remainingPct
           : null;
-        const reserveFloorPct = Number(policy?.reserveFloorPct?.[b] ?? p.reserveFloorPct ?? 0);
         const contributedTotalPct = Number(prevFree.contributedTotalPct || 0);
         const contributedUsedPct = Number(prevFree.contributedUsedPct || 0);
         const contributedRawRemainingPct = prevFree.contributedRawRemainingPct !== undefined
           ? Math.max(0, Number(prevFree.contributedRawRemainingPct || 0))
           : Math.max(0, Math.round((contributedTotalPct - contributedUsedPct) * 1000) / 1000);
-        const poolAboveFloor = poolRemPct === null
+        const contributedRemainingPct = poolRemPct === null
           ? contributedRawRemainingPct
-          : Math.max(0, Math.round((poolRemPct - reserveFloorPct) * 1000) / 1000);
-        const contributedRemainingPct = Math.max(0, Math.min(contributedRawRemainingPct, poolAboveFloor));
+          : Math.max(0, Math.min(contributedRawRemainingPct, Math.max(0, poolRemPct)));
         const contributedActive = (policy?.mode || 'shared_pool') === 'shared_pool' && contributedRemainingPct > 0;
         const resetWindowActive = win.freePoolActive;
         const combinedActive = resetWindowActive || contributedActive;
@@ -174,6 +205,7 @@ export class QuotaManager {
           : 0;
         poolState[b] = {
           ...p,
+          reserveFloorPct: 0,
           freePool: {
             ...prevFree,
             enabled: win.freePoolEnabled,
@@ -208,6 +240,7 @@ export class QuotaManager {
       config: summarizeConfigForModel(config),
       policy,
       poolState,
+      allocationSummary: config.role === 'master' ? buildAllocationSummary(state.cachedMembers || []) : null,
       masterFiveHour: config.role === 'master' ? buildMasterFiveHourView(state.usageSnapshot, poolState) : null,
       memberState: state.cachedMemberState,
       peers: state.cachedPeers || [],
@@ -269,6 +302,7 @@ export class QuotaManager {
         : null,
       decision: fullStatus.decision,
       poolState: fullStatus.poolState,
+      allocationSummary: fullStatus.config.role === 'master' ? fullStatus.allocationSummary : undefined,
       masterFiveHour: fullStatus.config.role === 'master' ? fullStatus.masterFiveHour : undefined,
       memberState: fullStatus.memberState,
       members: fullStatus.config.role === 'master' ? fullStatus.members : undefined,
@@ -366,8 +400,8 @@ export class QuotaManager {
     familyName = '我的家庭组',
     displayName = '母号管理员',
     mode = 'shared_pool',
-    geminiReserveFloorPct = 20,
-    thirdPartyReserveFloorPct = 20,
+    geminiReserveFloorPct = 0,
+    thirdPartyReserveFloorPct = 0,
     offlineMode = 'grace_strict',
     graceMinutes = 10,
     bootstrapSecret = '',
@@ -387,8 +421,8 @@ export class QuotaManager {
       displayName,
       mode,
       reserveFloorPct: {
-        gemini: Number(geminiReserveFloorPct),
-        thirdParty: Number(thirdPartyReserveFloorPct),
+        gemini: 0,
+        thirdParty: 0,
       },
       offlinePolicy: {
         mode: offlineMode,
