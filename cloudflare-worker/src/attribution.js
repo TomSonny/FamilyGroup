@@ -115,6 +115,9 @@ export function createEmptyPoolBucket() {
     remainingFraction: null,
     fiveHourRemainingFraction: null,
     fiveHourResetTime: null,
+    masterFiveHourRemainingFraction: null,
+    masterFiveHourResetTime: null,
+    masterFiveHourSnapshotAt: null,
     cycleResetTime: null,
     lastSnapshotAt: null,
     lastSnapshotBy: null,
@@ -410,10 +413,19 @@ export function reconcileBucketSnapshot(state, member, bucket, snapshotBucket, n
     mb.ownResetTime = newReset;
   }
   if (typeof snapshotBucket.fiveHourRemainingFraction === 'number' && Number.isFinite(snapshotBucket.fiveHourRemainingFraction)) {
-    poolBucket.fiveHourRemainingFraction = Math.max(0, Math.min(1, snapshotBucket.fiveHourRemainingFraction));
+    const clamped5h = Math.max(0, Math.min(1, snapshotBucket.fiveHourRemainingFraction));
+    poolBucket.fiveHourRemainingFraction = clamped5h;
+    if (member.role === 'master') {
+      poolBucket.masterFiveHourRemainingFraction = clamped5h;
+      poolBucket.masterFiveHourSnapshotAt = nowIso;
+    }
   }
   if (snapshotBucket.fiveHourResetTime !== undefined) {
-    poolBucket.fiveHourResetTime = snapshotBucket.fiveHourResetTime || null;
+    const clean5hReset = snapshotBucket.fiveHourResetTime || null;
+    poolBucket.fiveHourResetTime = clean5hReset;
+    if (member.role === 'master') {
+      poolBucket.masterFiveHourResetTime = clean5hReset;
+    }
   }
 
   if (typeof newRem !== 'number' || !Number.isFinite(newRem)) {

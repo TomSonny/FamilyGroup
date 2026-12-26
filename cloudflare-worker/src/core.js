@@ -174,6 +174,11 @@ function buildPoolView(state, nowMs = Date.now()) {
       usedPct: typeof p.remainingFraction === 'number' ? clampPct((1 - p.remainingFraction) * 100) : null,
       fiveHourRemainingPct: typeof p.fiveHourRemainingFraction === 'number' ? roundPct(p.fiveHourRemainingFraction * 100) : null,
       fiveHourResetTime: p.fiveHourResetTime || null,
+      masterFiveHourRemainingPct: typeof p.masterFiveHourRemainingFraction === 'number'
+        ? roundPct(p.masterFiveHourRemainingFraction * 100)
+        : (typeof p.fiveHourRemainingFraction === 'number' ? roundPct(p.fiveHourRemainingFraction * 100) : null),
+      masterFiveHourResetTime: p.masterFiveHourResetTime || p.fiveHourResetTime || null,
+      masterFiveHourSnapshotAt: p.masterFiveHourSnapshotAt || p.lastSnapshotAt || null,
       cycleResetTime: p.cycleResetTime || null,
       lastSnapshotAt: p.lastSnapshotAt || null,
       lastSnapshotBy: p.lastSnapshotBy || null,

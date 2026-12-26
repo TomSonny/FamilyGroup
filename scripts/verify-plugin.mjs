@@ -251,6 +251,13 @@ async function main() {
       /共享自由额度池|\\u5171\\u4eab\\u81ea\\u7531\\u989d\\u5ea6\\u6c60/i.test(html),
       'dist/dashboard.html missing Shared Free Quota Pool label'
     );
+    assert.ok(html.includes('fqg-ring-svg'), 'dist/dashboard.html missing fqg-ring-svg');
+    assert.ok(html.includes('fqg-5h-section'), 'dist/dashboard.html missing fqg-5h-section');
+    assert.ok(html.includes('fqg-freepool-card'), 'dist/dashboard.html missing fqg-freepool-card');
+    assert.ok(
+      /母号账号 5 小时额度|\\u6bcd\\u53f7\\u8d26\\u53f7 5 \\u5c0f\\u65f6\\u989d\\u5ea6/i.test(html),
+      'dist/dashboard.html missing Master 5h quota label'
+    );
     logPass(`1. UI bundle built cleanly (${(sizeBytes / 1024).toFixed(1)} KB)`);
 
     // 2. Manifest & config validation
@@ -1625,6 +1632,92 @@ async function main() {
       await fpMock.close();
     }
     logPass('7d. 4-hour pre-reset reminder & Shared Free Quota Pool E2E: override, zero-cap toggle, floor toggle, pause, dedup, rollover');
+
+    // 7e. Master-exclusive 5-hour dual quota tracking (Worker + QuotaManager)
+    const m5Mock = await startMockWorkerServer();
+    try {
+      const g5Reset = new Date(Date.now() + 3 * 3600_000).toISOString();
+      const t5Reset = new Date(Date.now() + 4 * 3600_000).toISOString();
+      const gWReset = new Date(Date.now() + 5 * 86400_000).toISOString();
+      const tWReset = new Date(Date.now() + 6 * 86400_000).toISOString();
+      const m5Init = await api(m5Mock.url, '/api/families/init', {
+        method: 'POST',
+        body: {
+          familyId: 'fam_m5',
+          displayName: '母号',
+          snapshot: {
+            gemini: { weeklyRemainingFraction: 0.8, weeklyResetTime: gWReset, fiveHourRemainingFraction: 0.72, fiveHourResetTime: g5Reset },
+            thirdParty: { weeklyRemainingFraction: 0.6, weeklyResetTime: tWReset, fiveHourRemainingFraction: 0.35, fiveHourResetTime: t5Reset },
+          },
+        },
+      });
+      const m5MasterTok = m5Init.data.masterToken;
+      const m5MasterId = m5Init.data.masterMemberId;
+      assert.equal(m5Init.data.state.poolState.gemini.masterFiveHourRemainingPct, 72);
+      assert.equal(m5Init.data.state.poolState.thirdParty.masterFiveHourRemainingPct, 35);
+      assert.equal(m5Init.data.state.poolState.gemini.masterFiveHourResetTime, g5Reset);
+      assert.equal(m5Init.data.state.poolState.thirdParty.masterFiveHourResetTime, t5Reset);
+
+      // Sub-member reporting different 5h fractions must NOT overwrite Master's 5h values
+      const m5Inv = await api(m5Mock.url, '/api/families/fam_m5/invites', {
+        method: 'POST',
+        token: m5MasterTok,
+        body: { geminiWeeklyLimitPct: 50, thirdPartyWeeklyLimitPct: 50 },
+      });
+      const m5Join = await api(m5Mock.url, '/api/families/fam_m5/join', {
+        method: 'POST',
+        body: { inviteCode: m5Inv.data.invite.code, displayName: '成员M5' },
+      });
+      await api(m5Mock.url, '/api/families/fam_m5/report', {
+        method: 'POST',
+        token: m5Join.data.memberToken,
+        body: {
+          snapshot: {
+            gemini: { weeklyRemainingFraction: 0.79, weeklyResetTime: gWReset, fiveHourRemainingFraction: 0.11, fiveHourResetTime: g5Reset },
+            thirdParty: { weeklyRemainingFraction: 0.59, weeklyResetTime: tWReset, fiveHourRemainingFraction: 0.99, fiveHourResetTime: t5Reset },
+          },
+        },
+      });
+      const m5State = await api(m5Mock.url, '/api/families/fam_m5/state', { token: m5MasterTok });
+      assert.equal(m5State.data.poolState.gemini.fiveHourRemainingPct, 11);
+      assert.equal(m5State.data.poolState.gemini.masterFiveHourRemainingPct, 72, 'Member 5h must not overwrite Master 5h (Gemini)');
+      assert.equal(m5State.data.poolState.thirdParty.masterFiveHourRemainingPct, 35, 'Member 5h must not overwrite Master 5h (3P)');
+
+      // QuotaManager exposes masterFiveHour for Master and null for member
+      const m5MasterDir = path.join(tmpRoot, 'm5-master-data');
+      const m5MemberDir = path.join(tmpRoot, 'm5-member-data');
+      fs.mkdirSync(m5MasterDir, { recursive: true });
+      fs.mkdirSync(m5MemberDir, { recursive: true });
+      fs.writeFileSync(path.join(m5MasterDir, 'config.json'), JSON.stringify({
+        role: 'master', workerUrl: m5Mock.url, familyId: 'fam_m5', memberId: m5MasterId, displayName: '母号', token: m5MasterTok,
+      }));
+      fs.writeFileSync(path.join(m5MasterDir, 'state.json'), JSON.stringify({
+        cachedPolicy: m5State.data.policy,
+        cachedPoolState: m5State.data.poolState,
+        cachedMemberState: m5State.data.memberState,
+      }));
+      fs.writeFileSync(path.join(m5MemberDir, 'config.json'), JSON.stringify({
+        role: 'member', workerUrl: m5Mock.url, familyId: 'fam_m5', memberId: m5Join.data.memberId, displayName: '成员M5', token: m5Join.data.memberToken,
+      }));
+      fs.writeFileSync(path.join(m5MemberDir, 'state.json'), JSON.stringify({
+        cachedPolicy: m5State.data.policy,
+        cachedPoolState: m5State.data.poolState,
+      }));
+
+      const m5MasterStatus = new QuotaManager(m5MasterDir).getLocalStatus();
+      assert.equal(m5MasterStatus.masterFiveHour.gemini.remainingPct, 72);
+      assert.equal(m5MasterStatus.masterFiveHour.gemini.usedPct, 28);
+      assert.equal(m5MasterStatus.masterFiveHour.gemini.resetTime, g5Reset);
+      assert.equal(m5MasterStatus.masterFiveHour.thirdParty.remainingPct, 35);
+      assert.equal(m5MasterStatus.masterFiveHour.thirdParty.usedPct, 65);
+      assert.equal(m5MasterStatus.masterFiveHour.thirdParty.resetTime, t5Reset);
+
+      const m5MemberStatus = new QuotaManager(m5MemberDir).getLocalStatus();
+      assert.equal(m5MemberStatus.masterFiveHour, null);
+    } finally {
+      await m5Mock.close();
+    }
+    logPass('7e. Master-exclusive 5h dual quota tracking: isolation from member snapshots, QuotaManager view');
 
     // 8. Syntax check Cloudflare Worker entrypoint via node --check
     for (const rel of ['cloudflare-worker/src/attribution.js', 'cloudflare-worker/src/core.js', 'cloudflare-worker/src/familyDO.js', 'cloudflare-worker/src/index.js']) {

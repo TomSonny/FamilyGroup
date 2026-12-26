@@ -4,7 +4,7 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 
-const app = new App({ name: 'Family Quota Guard', version: '1.3.0' }, {});
+const app = new App({ name: 'Family Quota Guard', version: '1.3.1' }, {});
 
 const uiState = {
   data: null,
@@ -75,6 +75,84 @@ async function copyText(text, label = '已复制') {
 function fmtPct(v) {
   if (v === null || v === undefined || Number.isNaN(Number(v))) return '—';
   return `${Number(v).toFixed(1)}%`;
+}
+
+function fmtShortPct(v) {
+  if (v === null || v === undefined || Number.isNaN(Number(v))) return '—';
+  const n = Number(v);
+  if (n > 0 && n < 10 && Math.abs(n - Math.round(n)) >= 0.05) {
+    return `${n.toFixed(1)}%`;
+  }
+  return `${Math.round(n)}%`;
+}
+
+function fmtOpenCountdown(cycleResetTime, hoursBeforeReset) {
+  if (!cycleResetTime) return '等待周期数据';
+  const resetMs = Date.parse(cycleResetTime);
+  if (!Number.isFinite(resetMs)) return '等待周期数据';
+  const openMs = resetMs - Number(hoursBeforeReset ?? 4) * 3600_000;
+  if (openMs <= Date.now()) return '已进入开放窗口';
+  return fmtCountdown(new Date(openMs).toISOString());
+}
+
+function remainingRingTone(rem, floor = 0, { isFreePool = false } = {}) {
+  if (isFreePool) return 'freepool';
+  if (rem === null || rem === undefined || Number.isNaN(Number(rem))) return 'muted';
+  const n = Number(rem);
+  if ((floor > 0 && n <= floor) || n <= 15) return 'danger';
+  if (n <= Math.max(35, floor + 10)) return 'warn';
+  return 'ok';
+}
+
+function usageRingTone(ratio, blocked = false, isFreePool = false) {
+  if (isFreePool) return 'freepool';
+  if (blocked || ratio >= 90) return 'danger';
+  if (ratio >= 70) return 'warn';
+  return 'info';
+}
+
+function renderRingGauge({
+  pct,
+  size = 92,
+  stroke = 8,
+  tone = 'ok',
+  markerPct = null,
+  centerMain = '—',
+  centerSub = '',
+  tooltip = '',
+}) {
+  const val = pct === null || pct === undefined || Number.isNaN(Number(pct))
+    ? null
+    : Math.max(0, Math.min(100, Number(pct)));
+  const hasMarker = typeof markerPct === 'number' && Number.isFinite(markerPct) && markerPct > 0 && markerPct < 100;
+  const pad = hasMarker ? 3 : 1;
+  const cx = size / 2;
+  const r = (size - stroke) / 2 - pad;
+  const circ = 2 * Math.PI * r;
+  const dashOffset = val === null ? circ : circ * (1 - val / 100);
+  const scaleCls = size <= 54 ? 'mini' : (size <= 86 ? 'md' : 'lg');
+
+  let markerSvg = '';
+  if (hasMarker) {
+    const angle = (-90 + (markerPct / 100) * 360) * (Math.PI / 180);
+    const mx = cx + r * Math.cos(angle);
+    const my = cx + r * Math.sin(angle);
+    markerSvg = `<circle cx="${mx.toFixed(1)}" cy="${my.toFixed(1)}" r="3.5" class="fqg-ring-marker" />`;
+  }
+
+  return `
+    <div class="fqg-ring-box ${scaleCls}" style="width:${size}px;height:${size}px;"${tooltip ? ` title="${esc(tooltip)}"` : ''}>
+      <svg class="fqg-ring-svg" viewBox="0 0 ${size} ${size}" width="${size}" height="${size}" aria-hidden="true">
+        <circle cx="${cx}" cy="${cx}" r="${r.toFixed(2)}" class="fqg-ring-track" stroke-width="${stroke}" />
+        <circle cx="${cx}" cy="${cx}" r="${r.toFixed(2)}" class="fqg-ring-progress ${esc(tone)}" stroke-width="${stroke}" stroke-linecap="round" stroke-dasharray="${circ.toFixed(2)}" stroke-dashoffset="${dashOffset.toFixed(2)}" stroke-opacity="${val !== null && val > 0 ? 1 : 0}" transform="rotate(-90 ${cx} ${cx})" />
+        ${markerSvg}
+      </svg>
+      <div class="fqg-ring-center">
+        <span class="fqg-ring-val">${esc(centerMain)}</span>
+        ${centerSub ? `<span class="fqg-ring-sub">${esc(centerSub)}</span>` : ''}
+      </div>
+    </div>
+  `;
 }
 
 function fmtVersion(v) {
@@ -173,17 +251,17 @@ function renderPoolCard(title, poolBucket, mode, opts = {}) {
   const rem = typeof b.remainingPct === 'number' ? b.remainingPct : null;
   const used = typeof b.usedPct === 'number' ? b.usedPct : null;
   const floor = Number(b.reserveFloorPct ?? 0);
-  const usedWidth = used !== null ? Math.min(100, Math.max(0, used)) : 0;
-  const floorMarkerLeft = Math.min(100, Math.max(0, 100 - floor));
-  const fiveH = typeof b.fiveHourRemainingPct === 'number' ? b.fiveHourRemainingPct : null;
   const unattr = Number(b.unattributedUsedPct || 0);
   const bucketKey = opts.bucketKey || '';
   const isThisArbOpen = uiState.arbitrate.open && uiState.arbitrate.bucket === bucketKey;
+  const isFree = Boolean(b.freePool?.active);
 
-  const fillCls = b.freePool?.active ? '' : (rem !== null && floor > 0 && rem <= floor ? 'danger' : (used !== null ? barClass(used) : ''));
-  const statusTag = b.freePool?.active
+  const ringTone = remainingRingTone(rem, floor, { isFreePool: isFree });
+  const statusTag = isFree
     ? '<span class="fqg-badge ok">自由池开放中</span>'
     : (b.resetNotice?.active ? '<span class="fqg-badge warn">即将重置</span>' : '');
+  const markerPct = mode === 'shared_pool' && floor > 0 ? floor : null;
+  const tooltip = markerPct !== null ? `红点标记为母号预留底线 (${floor.toFixed(0)}%)` : '';
 
   return `
     <div class="fqg-card">
@@ -194,27 +272,127 @@ function renderPoolCard(title, poolBucket, mode, opts = {}) {
         </div>
         <span class="fqg-muted">${b.cycleResetTime ? `重置：${esc(fmtCountdown(b.cycleResetTime))}` : '等待采集快照'}</span>
       </div>
-      <div class="fqg-split">
-        <div>
-          <span class="fqg-metric-big">${rem !== null ? fmtPct(rem) : '—'}</span>
-          <span class="fqg-muted"> 剩余 / 已用 ${used !== null ? fmtPct(used) : '—'}</span>
+      <div class="fqg-ring-card-body">
+        ${renderRingGauge({
+          pct: rem,
+          size: 96,
+          stroke: 8,
+          tone: ringTone,
+          markerPct,
+          centerMain: rem !== null ? fmtPct(rem) : '—',
+          centerSub: isFree ? '自由池中' : '周剩余',
+          tooltip,
+        })}
+        <div class="fqg-ring-card-info">
+          <div class="fqg-kv-list">
+            <div class="fqg-kv-row">
+              <span class="fqg-muted">已用占比</span>
+              <strong>${used !== null ? fmtPct(used) : '—'}</strong>
+            </div>
+            <div class="fqg-kv-row">
+              <span class="fqg-muted">周重置</span>
+              <span>${b.cycleResetTime ? esc(fmtCountdown(b.cycleResetTime)) : '等待采集'}</span>
+            </div>
+            <div class="fqg-kv-row">
+              <span class="fqg-muted">${mode === 'shared_pool' ? '预留底线' : '统计模式'}</span>
+              <span>${mode === 'shared_pool' ? fmtPct(floor) : '独立额度'}</span>
+            </div>
+            <div class="fqg-kv-row">
+              <span class="fqg-muted">${isFree ? '自由池剩余' : '校准次数'}</span>
+              <span>${isFree ? fmtPct(b.freePool.remainingPct) : `${b.calibratedSamples || 0} 次`}</span>
+            </div>
+          </div>
+          ${unattr > 0 ? `
+            <div class="fqg-actions" style="gap:6px;margin-top:6px;">
+              <span class="fqg-unattr-chip">未归因：${fmtPct(unattr)}</span>
+              ${opts.isMaster && mode === 'shared_pool' && bucketKey ? `
+                <button class="fqg-btn small warn" data-action="open-arbitrate" data-bucket="${esc(bucketKey)}" data-toggle="1" ${uiState.busy ? 'disabled' : ''}>${isThisArbOpen ? '收起仲裁' : '仲裁平摊'}</button>
+              ` : ''}
+            </div>
+          ` : ''}
         </div>
-        ${fiveH !== null ? `<span class="fqg-badge info">5h 剩余 ${fmtPct(fiveH)}</span>` : ''}
       </div>
-      <div class="fqg-bar-wrap" title="红色刻度为母号预留底线（已用达 ${floorMarkerLeft.toFixed(0)}% 时触发保护）">
-        <div class="fqg-bar-fill ${fillCls}" style="width:${usedWidth}%"></div>
-        ${mode === 'shared_pool' && floor > 0 ? `<div class="fqg-bar-marker" style="left:${floorMarkerLeft}%"></div>` : ''}
+    </div>
+  `;
+}
+
+function renderMasterFiveHourSection(data) {
+  const pool = data?.poolState || {};
+  const snap = data?.localUsageSnapshot || {};
+  const m5 = data?.masterFiveHour || {};
+
+  const resolveBucket = (key, title) => {
+    const entry = m5[key];
+    const snapB = snap[key];
+    const poolB = pool[key];
+    const rem = typeof entry?.remainingPct === 'number'
+      ? entry.remainingPct
+      : (typeof snapB?.fiveHourRemainingFraction === 'number'
+          ? Math.round(snapB.fiveHourRemainingFraction * 100000) / 1000
+          : (typeof poolB?.masterFiveHourRemainingPct === 'number'
+              ? poolB.masterFiveHourRemainingPct
+              : (typeof poolB?.fiveHourRemainingPct === 'number' ? poolB.fiveHourRemainingPct : null)));
+    const used = typeof entry?.usedPct === 'number'
+      ? entry.usedPct
+      : (rem !== null ? Math.max(0, Math.min(100, Math.round((100 - rem) * 1000) / 1000)) : null);
+    const resetTime = entry?.resetTime || snapB?.fiveHourResetTime || poolB?.masterFiveHourResetTime || poolB?.fiveHourResetTime || null;
+    const capturedAt = entry?.capturedAt || snap?.capturedAt || poolB?.masterFiveHourSnapshotAt || null;
+    let badge = '<span class="fqg-badge">等待采集</span>';
+    if (rem !== null) {
+      if (rem <= 15) badge = '<span class="fqg-badge danger">紧张</span>';
+      else if (rem <= 35) badge = '<span class="fqg-badge warn">偏低</span>';
+      else badge = '<span class="fqg-badge ok">充裕</span>';
+    }
+    return { key, title, rem, used, resetTime, capturedAt, badge };
+  };
+
+  const items = [
+    resolveBucket('gemini', '母号 Gemini 5h 额度'),
+    resolveBucket('thirdParty', '母号 Claude / GPT 3P 5h 额度'),
+  ];
+  const latestCapture = items.map((x) => x.capturedAt).filter(Boolean).sort().pop() || null;
+
+  return `
+    <div class="fqg-section fqg-5h-section">
+      <div class="fqg-section-head">
+        <h2 class="fqg-section-title">母号账号 5 小时额度</h2>
+        <span class="fqg-muted">${latestCapture ? `采样：${esc(fmtTime(latestCapture))}` : '等待母号采集 5h 快照'}</span>
       </div>
-      <div class="fqg-row-meta" style="align-items:center;">
-        <span>${b.freePool?.active ? `自由池剩余 ${fmtPct(b.freePool.remainingPct)}` : (mode === 'shared_pool' ? `母号预留底线：${fmtPct(floor)}` : '独立额度模式')}</span>
-        ${unattr > 0 ? `
-          <span class="fqg-actions" style="gap:6px;">
-            <span class="fqg-unattr-chip">未归因：${fmtPct(unattr)}</span>
-            ${opts.isMaster && mode === 'shared_pool' && bucketKey ? `
-              <button class="fqg-btn small warn" data-action="open-arbitrate" data-bucket="${esc(bucketKey)}" data-toggle="1" ${uiState.busy ? 'disabled' : ''}>${isThisArbOpen ? '收起仲裁' : '仲裁平摊'}</button>
-            ` : ''}
-          </span>
-        ` : `<span>已校准 ${b.calibratedSamples || 0} 次</span>`}
+      <div class="fqg-grid">
+        ${items.map((item) => `
+          <div class="fqg-card">
+            <div class="fqg-card-head">
+              <h3 class="fqg-card-title">${esc(item.title)}</h3>
+              ${item.badge}
+            </div>
+            <div class="fqg-ring-card-body">
+              ${renderRingGauge({
+                pct: item.rem,
+                size: 84,
+                stroke: 7,
+                tone: remainingRingTone(item.rem, 0),
+                centerMain: item.rem !== null ? fmtPct(item.rem) : '—',
+                centerSub: '5h 剩余',
+              })}
+              <div class="fqg-ring-card-info">
+                <div class="fqg-kv-list">
+                  <div class="fqg-kv-row">
+                    <span class="fqg-muted">已消耗</span>
+                    <strong>${item.used !== null ? fmtPct(item.used) : '—'}</strong>
+                  </div>
+                  <div class="fqg-kv-row">
+                    <span class="fqg-muted">重置倒计时</span>
+                    <span>${item.resetTime ? esc(fmtCountdown(item.resetTime)) : '等待采集'}</span>
+                  </div>
+                  <div class="fqg-kv-row">
+                    <span class="fqg-muted">重置时刻</span>
+                    <span class="fqg-muted">${item.resetTime ? esc(fmtTime(item.resetTime)) : '—'}</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        `).join('')}
       </div>
     </div>
   `;
@@ -416,55 +594,102 @@ function renderArbitrationPanel(data) {
 }
 
 function renderResetFreePoolSection(data) {
+  const policy = data?.policy || {};
+  const rel = policy.resetReleasePolicy || {
+    noticeHoursBeforeReset: 4,
+    freePoolEnabled: true,
+    freePoolHoursBeforeReset: 4,
+    freePoolIncludeReserveFloor: true,
+    freePoolAllowZeroCapMembers: true,
+  };
   const pool = data?.poolState || {};
   const entries = [
-    { key: 'gemini', label: 'Gemini 周额度', b: pool.gemini },
-    { key: 'thirdParty', label: 'Claude / GPT 3P 周额度', b: pool.thirdParty },
+    { key: 'gemini', label: 'Gemini 自由池', b: pool.gemini },
+    { key: 'thirdParty', label: 'Claude / GPT 3P 自由池', b: pool.thirdParty },
   ].filter((x) => x.b);
 
-  const freeBuckets = entries.filter((x) => x.b?.freePool?.active);
   const noticeOnlyBuckets = entries.filter((x) => x.b?.resetNotice?.active && !x.b?.freePool?.active);
   const parts = [];
-
-  if (freeBuckets.length > 0) {
-    parts.push(`
-      <div class="fqg-card fqg-freepool-card">
-        <div class="fqg-card-head">
-          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-            <h3 class="fqg-card-title">🎉 共享自由额度池已开放</h3>
-            <span class="fqg-badge ok">全员可用 · 不限个人周阈值</span>
-          </div>
-          <span class="fqg-muted">周期重置后自动恢复常规阈值</span>
-        </div>
-        <div class="fqg-freepool-grid">
-          ${freeBuckets.map(({ label, b }) => {
-            const fp = b.freePool || {};
-            const rem = typeof fp.remainingPct === 'number' ? fp.remainingPct : b.remainingPct;
-            const alloc = typeof fp.allocatedPct === 'number' ? fp.allocatedPct : rem;
-            const used = Number(fp.usedPct || 0);
-            return `
-              <div class="fqg-freepool-item">
-                <div class="fqg-split">
-                  <strong>${esc(label)}</strong>
-                  <span class="fqg-muted">重置：${esc(fmtCountdown(b.cycleResetTime))}</span>
-                </div>
-                <div class="fqg-row-meta" style="margin-top:4px;">
-                  <span>已分配：<strong>${fmtPct(alloc)}</strong></span>
-                  <span>剩余自由额度：<strong>${fmtPct(rem)}</strong></span>
-                  <span>自由池已消耗：<strong>${fmtPct(used)}</strong></span>
-                </div>
-              </div>
-            `;
-          }).join('')}
-        </div>
-      </div>
-    `);
-  }
 
   for (const { label, b } of noticeOnlyBuckets) {
     parts.push(`
       <div class="fqg-banner">
         ⏰ 周额度重置提醒：<strong>${esc(label)}</strong> 将在 <strong>${esc(fmtCountdown(b.cycleResetTime))}</strong> 重置（当前剩余 ${fmtPct(b.remainingPct)}），请合理安排使用避免过期浪费。
+      </div>
+    `);
+  }
+
+  if (policy.mode !== 'individual' && rel.freePoolEnabled !== false && entries.length > 0) {
+    const anyActive = entries.some((x) => x.b?.freePool?.active);
+    const hours = rel.freePoolHoursBeforeReset ?? 4;
+    const includeFloor = rel.freePoolIncludeReserveFloor !== false;
+    parts.push(`
+      <div class="fqg-card fqg-freepool-card ${anyActive ? 'active' : 'standby'}">
+        <div class="fqg-card-head">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <h3 class="fqg-card-title">${anyActive ? '🎉 共享自由额度池' : '共享自由额度池'}</h3>
+            <span class="fqg-badge ${anyActive ? 'ok' : 'info'}">${anyActive ? '已开放 · 全员不限个人周阈值' : `重置前 ${hours}h 自动开放`}</span>
+          </div>
+          <span class="fqg-muted">${includeFloor ? '含预留底线全部释放' : '保留母号预留底线'}</span>
+        </div>
+        <div class="fqg-freepool-grid">
+          ${entries.map(({ label, b }) => {
+            const fp = b.freePool || {};
+            if (fp.active) {
+              const rem = typeof fp.remainingPct === 'number' ? fp.remainingPct : b.remainingPct;
+              const alloc = typeof fp.allocatedPct === 'number' && fp.allocatedPct > 0 ? fp.allocatedPct : rem;
+              const ringPct = alloc && alloc > 0 && rem !== null ? Math.min(100, (rem / alloc) * 100) : (rem ?? 0);
+              return `
+                <div class="fqg-freepool-item">
+                  ${renderRingGauge({
+                    pct: ringPct,
+                    size: 80,
+                    stroke: 7,
+                    tone: 'freepool',
+                    centerMain: rem !== null ? fmtPct(rem) : '—',
+                    centerSub: '自由剩余',
+                  })}
+                  <div class="fqg-ring-card-info">
+                    <div class="fqg-split" style="margin-bottom:4px;">
+                      <strong>${esc(label)}</strong>
+                      <span class="fqg-badge ok">开放中</span>
+                    </div>
+                    <div class="fqg-kv-list">
+                      <div class="fqg-kv-row"><span class="fqg-muted">已分配</span><strong>${fmtPct(alloc)}</strong></div>
+                      <div class="fqg-kv-row"><span class="fqg-muted">自由池已用</span><span>${fmtPct(fp.usedPct || 0)}</span></div>
+                      <div class="fqg-kv-row"><span class="fqg-muted">重置</span><span>${esc(fmtCountdown(b.cycleResetTime))}</span></div>
+                    </div>
+                  </div>
+                </div>
+              `;
+            }
+            const rem = typeof b.remainingPct === 'number' ? b.remainingPct : null;
+            const floor = Number(b.reserveFloorPct ?? 0);
+            const previewPct = rem === null ? null : (includeFloor ? rem : Math.max(0, rem - floor));
+            return `
+              <div class="fqg-freepool-item">
+                ${renderRingGauge({
+                  pct: previewPct,
+                  size: 80,
+                  stroke: 7,
+                  tone: previewPct !== null && previewPct > 0 ? 'info' : 'muted',
+                  centerMain: previewPct !== null ? fmtPct(previewPct) : '—',
+                  centerSub: '预计释放',
+                })}
+                <div class="fqg-ring-card-info">
+                  <div class="fqg-split" style="margin-bottom:4px;">
+                    <strong>${esc(label)}</strong>
+                    <span class="fqg-badge">待开放</span>
+                  </div>
+                  <div class="fqg-kv-list">
+                    <div class="fqg-kv-row"><span class="fqg-muted">距开放</span><span>${esc(fmtOpenCountdown(b.cycleResetTime, hours))}</span></div>
+                    <div class="fqg-kv-row"><span class="fqg-muted">周重置</span><span>${esc(fmtCountdown(b.cycleResetTime))}</span></div>
+                  </div>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
       </div>
     `);
   }
@@ -500,7 +725,7 @@ function renderSetupView() {
         </div>
       </div>
       <div class="fqg-actions">
-        <span class="fqg-badge">${esc(fmtVersion(uiState.data?.pluginVersion || '1.3.0'))}</span>
+        <span class="fqg-badge">${esc(fmtVersion(uiState.data?.pluginVersion || '1.3.1'))}</span>
         <button class="fqg-btn small" data-action="check-update" ${uiState.busy ? 'disabled' : ''}>检查更新</button>
         <span class="fqg-badge warn">未配置</span>
       </div>
@@ -637,22 +862,40 @@ function renderMemberRow(m, policy, masterVersion) {
       </div>
 
       <div class="fqg-member-bars">
-        <div>
-          <div class="fqg-row-meta">
-            <span>Gemini 周用量：<strong>${fmtPct(g.usedPct || 0)}</strong> / ${fmtLimit(gLim)}${(g.arbitratedUsedPct || 0) > 0 ? ` <span class="fqg-arb-tag" title="其中包含管理员手动仲裁平摊的未归因额度">含仲裁 ${fmtPct(g.arbitratedUsedPct)}</span>` : ''}</span>
-            <span class="fqg-muted">${fmtTokens(gTokens)} tok</span>
-          </div>
-          <div class="fqg-bar-wrap">
-            <div class="fqg-bar-fill ${g.blocked ? 'danger' : barClass(gRatio)}" style="width:${gLim === 0 ? 100 : gRatio}%"></div>
+        <div class="fqg-member-metric">
+          ${renderRingGauge({
+            pct: gLim === 0 ? 100 : gRatio,
+            size: 46,
+            stroke: 5,
+            tone: usageRingTone(gRatio, g.blocked, Boolean(g.freePoolActive)),
+            centerMain: fmtShortPct(g.usedPct || 0),
+          })}
+          <div class="fqg-member-metric-info">
+            <div class="fqg-row-meta">
+              <span>Gemini 周用量</span>
+              <span class="fqg-muted">${fmtTokens(gTokens)} tok</span>
+            </div>
+            <div style="font-size:12px;">
+              <strong>${fmtPct(g.usedPct || 0)}</strong> / ${fmtLimit(gLim)}${(g.arbitratedUsedPct || 0) > 0 ? ` <span class="fqg-arb-tag" title="其中包含管理员手动仲裁平摊的未归因额度">含仲裁 ${fmtPct(g.arbitratedUsedPct)}</span>` : ''}
+            </div>
           </div>
         </div>
-        <div>
-          <div class="fqg-row-meta">
-            <span>Claude/GPT 3P：<strong>${fmtPct(t.usedPct || 0)}</strong> / ${fmtLimit(tLim)}${(t.arbitratedUsedPct || 0) > 0 ? ` <span class="fqg-arb-tag" title="其中包含管理员手动仲裁平摊的未归因额度">含仲裁 ${fmtPct(t.arbitratedUsedPct)}</span>` : ''}</span>
-            <span class="fqg-muted">${fmtTokens(tTokens)} tok</span>
-          </div>
-          <div class="fqg-bar-wrap">
-            <div class="fqg-bar-fill ${t.blocked ? 'danger' : barClass(tRatio)}" style="width:${tLim === 0 ? 100 : tRatio}%"></div>
+        <div class="fqg-member-metric">
+          ${renderRingGauge({
+            pct: tLim === 0 ? 100 : tRatio,
+            size: 46,
+            stroke: 5,
+            tone: usageRingTone(tRatio, t.blocked, Boolean(t.freePoolActive)),
+            centerMain: fmtShortPct(t.usedPct || 0),
+          })}
+          <div class="fqg-member-metric-info">
+            <div class="fqg-row-meta">
+              <span>Claude / GPT 3P</span>
+              <span class="fqg-muted">${fmtTokens(tTokens)} tok</span>
+            </div>
+            <div style="font-size:12px;">
+              <strong>${fmtPct(t.usedPct || 0)}</strong> / ${fmtLimit(tLim)}${(t.arbitratedUsedPct || 0) > 0 ? ` <span class="fqg-arb-tag" title="其中包含管理员手动仲裁平摊的未归因额度">含仲裁 ${fmtPct(t.arbitratedUsedPct)}</span>` : ''}
+            </div>
           </div>
         </div>
       </div>
@@ -897,6 +1140,7 @@ function renderMasterView(data) {
   const recentAnom = anomalies.find((a) => !a.resolvedAt);
   const canArbRecent = recentAnom && recentAnom.type === 'unattributed_drop' && p.mode === 'shared_pool' && Number(pool[recentAnom.bucket]?.unattributedUsedPct || 0) > 0;
   const offlineAlertMembers = members.filter((m) => m.role !== 'master' && m.lastSeenAt && (Date.now() - Date.parse(m.lastSeenAt)) > 15 * 60000);
+  const anyFreeActive = Boolean(pool.gemini?.freePool?.active || pool.thirdParty?.freePool?.active);
   const disconnectKey = 'disconnect';
 
   return `
@@ -909,7 +1153,7 @@ function renderMasterView(data) {
         </div>
       </div>
       <div class="fqg-actions">
-        <span class="fqg-badge">${esc(fmtVersion(data.pluginVersion || '1.3.0'))}</span>
+        <span class="fqg-badge">${esc(fmtVersion(data.pluginVersion || '1.3.1'))}</span>
         <button class="fqg-btn small" data-action="check-update" ${uiState.busy ? 'disabled' : ''}>检查更新</button>
         <span class="fqg-badge info">母号管理</span>
         <span class="fqg-badge">${p.mode === 'individual' ? '独立额度' : '共享周额度池'}</span>
@@ -919,7 +1163,6 @@ function renderMasterView(data) {
     </div>
 
     ${renderUpdateBanner(data)}
-    ${renderResetFreePoolSection(data)}
     ${uiState.error ? `<div class="fqg-banner danger">${esc(uiState.error)}</div>` : ''}
     ${data.syncMeta?.lastSyncError ? `<div class="fqg-banner">同步警告：${esc(data.syncMeta.lastSyncError)}</div>` : ''}
     ${recentAnom ? `
@@ -932,10 +1175,16 @@ function renderMasterView(data) {
     ` : ''}
     ${offlineAlertMembers.length > 0 ? `<div class="fqg-banner">有 ${offlineAlertMembers.length} 位成员超过 15 分钟未上报心跳：${offlineAlertMembers.map((m) => esc(m.displayName)).join('、')}</div>` : ''}
 
+    ${anyFreeActive ? renderResetFreePoolSection(data) : ''}
+
     <div class="fqg-grid">
       ${renderPoolCard('Gemini 周额度池', pool.gemini, p.mode, { bucketKey: 'gemini', isMaster: true })}
       ${renderPoolCard('Claude / GPT 3P 周额度池', pool.thirdParty, p.mode, { bucketKey: 'thirdParty', isMaster: true })}
     </div>
+
+    ${renderMasterFiveHourSection(data)}
+
+    ${!anyFreeActive ? renderResetFreePoolSection(data) : ''}
 
     ${p.mode === 'shared_pool' && uiState.arbitrate.open ? renderArbitrationPanel(data) : ''}
 
@@ -989,7 +1238,7 @@ function renderMemberView(data) {
         </div>
       </div>
       <div class="fqg-actions">
-        <span class="fqg-badge">${esc(fmtVersion(data.pluginVersion || '1.3.0'))}</span>
+        <span class="fqg-badge">${esc(fmtVersion(data.pluginVersion || '1.3.1'))}</span>
         <button class="fqg-btn small" data-action="check-update" ${uiState.busy ? 'disabled' : ''}>检查更新</button>
         ${statusBadge}
         <button class="fqg-btn small primary" data-action="sync-now" ${uiState.busy ? 'disabled' : ''}>${uiState.busy ? '同步中...' : '立即同步'}</button>
@@ -998,10 +1247,10 @@ function renderMemberView(data) {
     </div>
 
     ${renderUpdateBanner(data)}
-    ${renderResetFreePoolSection(data)}
     ${uiState.error ? `<div class="fqg-banner danger">${esc(uiState.error)}</div>` : ''}
     ${!decision.allowed ? `<div class="fqg-banner danger">${esc(decision.reason)}</div>` : ''}
     ${decision.inOfflineGrace ? `<div class="fqg-banner">当前无法连接同步服务，已进入离线宽限模式（约剩余 ${decision.graceRemainingMinutes ?? 0} 分钟）。</div>` : ''}
+    ${anyFree ? renderResetFreePoolSection(data) : ''}
 
     <div class="fqg-grid">
       <div class="fqg-card">
@@ -1012,15 +1261,25 @@ function renderMemberView(data) {
           </div>
           <span class="fqg-muted">上限：${fmtLimit(gLim)}</span>
         </div>
-        <div class="fqg-metric-big">${fmtPct(g.usedPct || 0)}</div>
-        <div class="fqg-bar-wrap">
-          <div class="fqg-bar-fill ${gFree ? '' : (g.blocked ? 'danger' : barClass(gRatio))}" style="width:${gLim === 0 ? 100 : gRatio}%"></div>
+        <div class="fqg-ring-card-body">
+          ${renderRingGauge({
+            pct: gLim === 0 ? 100 : gRatio,
+            size: 92,
+            stroke: 8,
+            tone: usageRingTone(gRatio, g.blocked, gFree),
+            centerMain: fmtPct(g.usedPct || 0),
+            centerSub: gFree ? '自由池中' : `上限 ${fmtLimit(gLim)}`,
+          })}
+          <div class="fqg-ring-card-info">
+            <div class="fqg-kv-list">
+              <div class="fqg-kv-row"><span class="fqg-muted">周重置</span><span>${esc(fmtCountdown(pool.gemini?.cycleResetTime))}</span></div>
+              <div class="fqg-kv-row"><span class="fqg-muted">共享池剩余</span><strong>${fmtPct(pool.gemini?.remainingPct)}</strong></div>
+              <div class="fqg-kv-row"><span class="fqg-muted">预留底线</span><span>${fmtPct(pool.gemini?.reserveFloorPct)}</span></div>
+              <div class="fqg-kv-row"><span class="fqg-muted">本周消耗</span><span>${fmtTokens((g.tokens?.input || 0) + (g.tokens?.output || 0))} · ${g.tokens?.turns || 0} 轮</span></div>
+            </div>
+            ${(g.arbitratedUsedPct || 0) > 0 ? `<div class="fqg-muted" style="margin-top:4px;">含仲裁平摊：${fmtPct(g.arbitratedUsedPct)}</div>` : ''}
+          </div>
         </div>
-        <div class="fqg-row-meta">
-          <span>重置：${esc(fmtCountdown(pool.gemini?.cycleResetTime))}</span>
-          <span>共享池剩余：${fmtPct(pool.gemini?.remainingPct)}（底线 ${fmtPct(pool.gemini?.reserveFloorPct)}）</span>
-        </div>
-        <div class="fqg-muted" style="margin-top:4px;">本周 Token：${fmtTokens((g.tokens?.input || 0) + (g.tokens?.output || 0))} · 对话轮次：${g.tokens?.turns || 0}${(g.arbitratedUsedPct || 0) > 0 ? ` · 含仲裁平摊：${fmtPct(g.arbitratedUsedPct)}` : ''}</div>
       </div>
 
       <div class="fqg-card">
@@ -1031,17 +1290,29 @@ function renderMemberView(data) {
           </div>
           <span class="fqg-muted">上限：${fmtLimit(tLim)}</span>
         </div>
-        <div class="fqg-metric-big">${fmtPct(t.usedPct || 0)}</div>
-        <div class="fqg-bar-wrap">
-          <div class="fqg-bar-fill ${tFree ? '' : (t.blocked ? 'danger' : barClass(tRatio))}" style="width:${tLim === 0 ? 100 : tRatio}%"></div>
+        <div class="fqg-ring-card-body">
+          ${renderRingGauge({
+            pct: tLim === 0 ? 100 : tRatio,
+            size: 92,
+            stroke: 8,
+            tone: usageRingTone(tRatio, t.blocked, tFree),
+            centerMain: fmtPct(t.usedPct || 0),
+            centerSub: tFree ? '自由池中' : `上限 ${fmtLimit(tLim)}`,
+          })}
+          <div class="fqg-ring-card-info">
+            <div class="fqg-kv-list">
+              <div class="fqg-kv-row"><span class="fqg-muted">周重置</span><span>${esc(fmtCountdown(pool.thirdParty?.cycleResetTime))}</span></div>
+              <div class="fqg-kv-row"><span class="fqg-muted">共享池剩余</span><strong>${fmtPct(pool.thirdParty?.remainingPct)}</strong></div>
+              <div class="fqg-kv-row"><span class="fqg-muted">预留底线</span><span>${fmtPct(pool.thirdParty?.reserveFloorPct)}</span></div>
+              <div class="fqg-kv-row"><span class="fqg-muted">本周消耗</span><span>${fmtTokens((t.tokens?.input || 0) + (t.tokens?.output || 0))} · ${t.tokens?.turns || 0} 轮</span></div>
+            </div>
+            ${(t.arbitratedUsedPct || 0) > 0 ? `<div class="fqg-muted" style="margin-top:4px;">含仲裁平摊：${fmtPct(t.arbitratedUsedPct)}</div>` : ''}
+          </div>
         </div>
-        <div class="fqg-row-meta">
-          <span>重置：${esc(fmtCountdown(pool.thirdParty?.cycleResetTime))}</span>
-          <span>共享池剩余：${fmtPct(pool.thirdParty?.remainingPct)}（底线 ${fmtPct(pool.thirdParty?.reserveFloorPct)}）</span>
-        </div>
-        <div class="fqg-muted" style="margin-top:4px;">本周 Token：${fmtTokens((t.tokens?.input || 0) + (t.tokens?.output || 0))} · 对话轮次：${t.tokens?.turns || 0}${(t.arbitratedUsedPct || 0) > 0 ? ` · 含仲裁平摊：${fmtPct(t.arbitratedUsedPct)}` : ''}</div>
       </div>
     </div>
+
+    ${!anyFree ? renderResetFreePoolSection(data) : ''}
   `;
 }
 

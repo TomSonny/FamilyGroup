@@ -40,6 +40,65 @@ export function applyServerStateSnapshot(state, serverData) {
   if (Array.isArray(serverData.history)) state.cachedHistory = serverData.history;
 }
 
+function buildMasterFiveHourView(localUsageSnapshot, poolState) {
+  const out = {};
+  for (const b of ['gemini', 'thirdParty']) {
+    const localB = localUsageSnapshot?.[b];
+    const localFrac = localB?.fiveHourRemainingFraction;
+    const localRem = typeof localFrac === 'number' && Number.isFinite(localFrac)
+      ? Math.max(0, Math.min(100, Math.round(localFrac * 100000) / 1000))
+      : null;
+    const localCandidate = localRem !== null
+      ? {
+          remainingPct: localRem,
+          resetTime: localB?.fiveHourResetTime || null,
+          capturedAt: localUsageSnapshot?.capturedAt || null,
+          ts: localUsageSnapshot?.capturedAt ? Date.parse(localUsageSnapshot.capturedAt) : NaN,
+        }
+      : null;
+
+    const srvB = poolState?.[b];
+    const srvRemRaw = typeof srvB?.masterFiveHourRemainingPct === 'number'
+      ? srvB.masterFiveHourRemainingPct
+      : (typeof srvB?.fiveHourRemainingPct === 'number' ? srvB.fiveHourRemainingPct : null);
+    const srvRem = srvRemRaw !== null && Number.isFinite(srvRemRaw)
+      ? Math.max(0, Math.min(100, Math.round(srvRemRaw * 1000) / 1000))
+      : null;
+    const srvCaptured = srvB?.masterFiveHourSnapshotAt || srvB?.lastSnapshotAt || null;
+    const srvCandidate = srvRem !== null
+      ? {
+          remainingPct: srvRem,
+          resetTime: srvB?.masterFiveHourResetTime || srvB?.fiveHourResetTime || null,
+          capturedAt: srvCaptured,
+          ts: srvCaptured ? Date.parse(srvCaptured) : NaN,
+        }
+      : null;
+
+    let chosen = null;
+    if (localCandidate && srvCandidate) {
+      if (Number.isFinite(srvCandidate.ts) && (!Number.isFinite(localCandidate.ts) || srvCandidate.ts > localCandidate.ts)) {
+        chosen = srvCandidate;
+      } else {
+        chosen = localCandidate;
+      }
+    } else {
+      chosen = localCandidate || srvCandidate;
+    }
+
+    const remainingPct = chosen ? chosen.remainingPct : null;
+    const usedPct = remainingPct !== null
+      ? Math.max(0, Math.min(100, Math.round((100 - remainingPct) * 1000) / 1000))
+      : null;
+    out[b] = {
+      remainingPct,
+      usedPct,
+      resetTime: chosen?.resetTime || null,
+      capturedAt: chosen?.capturedAt || null,
+    };
+  }
+  return out;
+}
+
 export class QuotaManager {
   constructor(dataDir = resolveDataDir()) {
     this.dataDir = dataDir;
@@ -99,6 +158,7 @@ export class QuotaManager {
       config: summarizeConfigForModel(config),
       policy,
       poolState,
+      masterFiveHour: config.role === 'master' ? buildMasterFiveHourView(state.usageSnapshot, poolState) : null,
       memberState: state.cachedMemberState,
       decision,
       members: config.role === 'master' ? (state.cachedMembers || []) : [],
@@ -152,6 +212,7 @@ export class QuotaManager {
         : null,
       decision: fullStatus.decision,
       poolState: fullStatus.poolState,
+      masterFiveHour: fullStatus.config.role === 'master' ? fullStatus.masterFiveHour : undefined,
       memberState: fullStatus.memberState,
       members: fullStatus.config.role === 'master' ? fullStatus.members : undefined,
       activeInvites: fullStatus.config.role === 'master'

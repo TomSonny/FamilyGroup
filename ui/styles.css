@@ -220,17 +220,159 @@ html, body {
   margin-bottom: 14px;
 }
 
+.fqg-freepool-card.standby {
+  border-color: rgba(59, 130, 246, 0.35);
+  background: linear-gradient(135deg, var(--bg-info), var(--bg-2));
+}
+
 .fqg-freepool-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-  gap: 8px;
+  grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+  gap: 10px;
 }
 
 .fqg-freepool-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
   background: var(--bg-1);
   border: 1px solid var(--bd-success);
   border-radius: 8px;
-  padding: 8px 10px;
+  padding: 10px 12px;
+}
+
+.fqg-freepool-card.standby .fqg-freepool-item {
+  border-color: var(--bd-1);
+}
+
+.fqg-section {
+  margin-bottom: 14px;
+}
+
+.fqg-section .fqg-grid {
+  margin-bottom: 0;
+}
+
+.fqg-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.fqg-section-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--fg-2);
+}
+
+.fqg-ring-box {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.fqg-ring-svg {
+  display: block;
+}
+
+.fqg-ring-track {
+  fill: none;
+  stroke: var(--bg-3);
+  opacity: 0.9;
+}
+
+.fqg-ring-progress {
+  fill: none;
+  transition: stroke-dashoffset 0.28s ease;
+}
+
+.fqg-ring-progress.ok { stroke: var(--fg-success, #34d399); }
+.fqg-ring-progress.info { stroke: var(--accent, #3b82f6); }
+.fqg-ring-progress.freepool { stroke: #10b981; }
+.fqg-ring-progress.warn { stroke: var(--fg-warning, #fbbf24); }
+.fqg-ring-progress.danger { stroke: var(--fg-danger, #f87171); }
+.fqg-ring-progress.muted { stroke: var(--fg-3, #94a3b8); opacity: 0.35; }
+
+.fqg-ring-marker {
+  fill: #ef4444;
+  stroke: var(--bg-2);
+  stroke-width: 1.5;
+}
+
+.fqg-ring-center {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  pointer-events: none;
+  line-height: 1.15;
+}
+
+.fqg-ring-val {
+  font-weight: 700;
+  color: var(--fg-1);
+  letter-spacing: -0.02em;
+}
+
+.fqg-ring-sub {
+  color: var(--fg-3);
+  margin-top: 2px;
+}
+
+.fqg-ring-box.lg .fqg-ring-val { font-size: 16px; }
+.fqg-ring-box.lg .fqg-ring-sub { font-size: 10px; }
+.fqg-ring-box.md .fqg-ring-val { font-size: 14px; }
+.fqg-ring-box.md .fqg-ring-sub { font-size: 9.5px; }
+.fqg-ring-box.mini .fqg-ring-val { font-size: 10.5px; }
+
+.fqg-ring-card-body {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.fqg-ring-card-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.fqg-kv-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.fqg-kv-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--fg-2);
+}
+
+.fqg-member-metric {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.fqg-member-metric-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
 .fqg-grid {
