@@ -17,7 +17,8 @@ description: 管理 Google 家庭组周额度同步、母号阈值限额、额�
 - `quota_setup_master`：母号在 Worker 上创建家庭组。
 - `quota_join_family`：成员凭 `fqg1:...` 加入令牌加入家庭组。
 - `quota_create_invite`：母号生成邀请码（完整的 `fqg1:...` 令牌在面板「邀请与成员包」页查看和复制）。
-- `quota_manage_member`：母号调整成员 Gemini / Claude(3P) 周额度阈值（`0` = 禁止使用，`null` = 不限）、暂停/恢复、重置用量或移除成员。
+- `quota_remove_invalid_invites`：母号移除单个或批量清理全部失效邀请令牌（已吊销/已用尽/已过期）。
+- `quota_manage_member`：母号调整成员 Gemini / Claude(3P) 周额度阈值（`0` = 禁止使用，`null` = 不限）、暂停/恢复或移除成员（成员用量已改为云端自动异步校准，官方/自然/重置卡重置时自动全员重置；打开 AGY 成员上线后会主动同步一次云端状态）。
 - `quota_update_policy`：母号切换 `shared_pool` / `individual` 模式、修改离线宽限策略以及 `resetReleasePolicy`（重置前消息提醒与共享自由额度池规则）和 `updatePolicy`（强制更新版本）。
 - `quota_arbitrate_unattributed`：母号手动仲裁未归因额度，将指定额度桶的未归因消耗平摊给家庭组成员（支持部分平摊、排除母号、指定成员列表与审计备注）。
 - `quota_contribute_quota`：成员或母号在共享池模式下将当前剩余周额度贡献至「共享自由额度池」或定向赠予给指定家庭成员（仅本周期有效，精确到 `0.01%`）。

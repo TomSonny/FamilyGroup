@@ -190,17 +190,66 @@ function emitPendingNotices(dataDir, state, { config, conversationId, nowMs, dec
 
 async function handleSessionStart(payload, dataDir) {
   const config = loadConfig(dataDir);
-  if (config.role !== 'unconfigured' && config.workerUrl && config.token) {
-    triggerBackgroundRefresh(dataDir, { minIntervalMs: 10000 });
-    if (payload?.conversationId) {
-      const state = loadState(dataDir);
-      return emitPendingNotices(dataDir, state, {
-        config,
-        conversationId: payload.conversationId,
-        nowMs: Date.now(),
-        decision: null,
-      });
+  if (config.role === 'unconfigured' || !config.workerUrl || !config.token) {
+    return {};
+  }
+
+  const state = loadState(dataDir);
+  const client = createSyncClient(config);
+  const outbox = readOutbox(dataDir, 20);
+  state.lastSyncAttemptAt = new Date().toISOString();
+
+  try {
+    if (outbox.length > 0) {
+      const rep = await client.report({
+        events: outbox,
+        fromHook: true,
+        clientVersion: getCurrentPluginVersion(),
+      }, 2500);
+      const confirmed = new Set([...(rep.acceptedTurnIds || []), ...(rep.duplicateTurnIds || [])]);
+      if (confirmed.size > 0) {
+        pruneOutboxByTurnIds(dataDir, confirmed);
+        subtractConfirmedPending(state, outbox, confirmed);
+      }
+      if (readOutbox(dataDir, 1).length === 0) {
+        zeroLocalPending(state);
+      }
+      applyServerStateSnapshot(state, rep);
     }
+
+    if (outbox.length === 0 || config.role === 'master') {
+      const full = await client.getState(2500);
+      applyServerStateSnapshot(state, full);
+    }
+
+    if (readOutbox(dataDir, 1).length === 0) {
+      zeroLocalPending(state);
+    }
+    state.cachedDecision = evaluateLocalDecision({
+      config,
+      state,
+      nowMs: Date.now(),
+      isOffline: false,
+      pluginVersion: getCurrentPluginVersion(),
+    });
+    saveState(dataDir, state);
+  } catch (err) {
+    state.lastSyncError = err?.message || String(err);
+    if (err instanceof SyncHttpError && err.authError) {
+      state.authRevoked = true;
+    }
+    saveState(dataDir, state);
+    appendHookLog(dataDir, `SessionStart sync error: ${state.lastSyncError}`);
+  }
+
+  triggerBackgroundRefresh(dataDir, { minIntervalMs: 10000 });
+  if (payload?.conversationId) {
+    return emitPendingNotices(dataDir, state, {
+      config,
+      conversationId: payload.conversationId,
+      nowMs: Date.now(),
+      decision: null,
+    });
   }
   return {};
 }

@@ -133,6 +133,20 @@ export function createSyncClient(config = {}) {
         timeoutMs,
       });
     },
+    removeInvite(code, timeoutMs = 6000) {
+      return requestJson(`${baseUrl()}/api/families/${fid()}/invites/${encodeURIComponent(code)}?purge=1`, {
+        method: 'DELETE',
+        token: token(),
+        timeoutMs,
+      });
+    },
+    clearInactiveInvites(timeoutMs = 6000) {
+      return requestJson(`${baseUrl()}/api/families/${fid()}/invites`, {
+        method: 'DELETE',
+        token: token(),
+        timeoutMs,
+      });
+    },
     updateMember(memberId, payload, timeoutMs = 6000) {
       return requestJson(`${baseUrl()}/api/families/${fid()}/members/${encodeURIComponent(memberId)}`, {
         method: 'PATCH',

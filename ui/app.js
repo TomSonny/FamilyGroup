@@ -4,7 +4,7 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 
-const app = new App({ name: 'Family Quota Guard', version: '1.3.3' }, {});
+const app = new App({ name: 'Family Quota Guard', version: '1.3.4' }, {});
 
 const uiState = {
   data: null,
@@ -1049,8 +1049,8 @@ function renderResetFreePoolSection(data) {
 
 function renderForceUpdateGate(data) {
   const enf = data?.updateEnforcement || {};
-  const minVer = enf.minRequiredVersion || data?.policy?.updatePolicy?.minRequiredVersion || '1.3.3';
-  const curVer = data?.pluginVersion || enf.currentVersion || '1.3.3';
+  const minVer = enf.minRequiredVersion || data?.policy?.updatePolicy?.minRequiredVersion || '1.3.4';
+  const curVer = data?.pluginVersion || enf.currentVersion || '1.3.4';
   const note = enf.updateMessage || data?.policy?.updatePolicy?.updateMessage || '';
   const pushedAt = enf.pushedAt || data?.policy?.updatePolicy?.pushedAt || null;
   return `
@@ -1122,7 +1122,7 @@ function renderSetupView() {
         </div>
       </div>
       <div class="fqg-actions">
-        <span class="fqg-badge">${esc(fmtVersion(uiState.data?.pluginVersion || '1.3.3'))}</span>
+        <span class="fqg-badge">${esc(fmtVersion(uiState.data?.pluginVersion || '1.3.4'))}</span>
         <button class="fqg-btn small" data-action="check-update" ${uiState.busy ? 'disabled' : ''}>检查更新</button>
         <span class="fqg-badge warn">未配置</span>
       </div>
@@ -1254,7 +1254,6 @@ function renderMemberRow(m, policy, masterVersion) {
               ${m.paused ? '恢复' : '暂停'}
             </button>
           ` : ''}
-          <button class="fqg-btn small" data-action="reset-member" data-id="${esc(m.memberId)}" ${uiState.busy ? 'disabled' : ''}>重置用量</button>
           ${m.role !== 'master' ? `
             <button class="fqg-btn small danger" data-action="remove-member" data-id="${esc(m.memberId)}" ${uiState.busy ? 'disabled' : ''}>
               ${isConfirmRemove ? '确认移除？' : '移除'}
@@ -1327,7 +1326,9 @@ function renderMemberRow(m, policy, masterVersion) {
 
 function renderMasterInvites(data) {
   const invites = data.invites || [];
+  const inactiveInvites = invites.filter((inv) => !inv.active);
   const latest = uiState.lastCreatedInvite;
+  const clearInvKey = 'clear-inactive-invites';
   return `
     <div class="fqg-card" style="margin-bottom:12px;">
       <h3 class="fqg-card-title" style="margin-bottom:8px;">生成成员邀请令牌</h3>
@@ -1368,26 +1369,39 @@ function renderMasterInvites(data) {
     ` : ''}
 
     <div class="fqg-card">
-      <h3 class="fqg-card-title" style="margin-bottom:8px;">邀请列表 (${invites.length})</h3>
+      <div class="fqg-card-head">
+        <h3 class="fqg-card-title">邀请列表 (${invites.length}${inactiveInvites.length > 0 ? ` · ${inactiveInvites.length} 个失效` : ''})</h3>
+        ${inactiveInvites.length > 0 ? `
+          <button class="fqg-btn small danger" data-action="clear-inactive-invites" ${uiState.busy ? 'disabled' : ''}>
+            ${uiState.confirmActionKey === clearInvKey ? `确认清理 ${inactiveInvites.length} 个？` : `清理失效令牌 (${inactiveInvites.length})`}
+          </button>
+        ` : ''}
+      </div>
       ${invites.length === 0 ? '<div class="fqg-empty">暂无邀请记录</div>' : `
         <div class="fqg-list">
-          ${invites.map((inv) => `
+          ${invites.map((inv) => {
+            const statusLabel = inv.revoked
+              ? '已吊销'
+              : (inv.active ? '有效' : (inv.status === 'exhausted' || inv.usedCount >= inv.maxUses ? '已用尽' : '已过期'));
+            return `
             <div class="fqg-list-item">
               <div class="fqg-split">
                 <div>
                   <strong>${esc(inv.code)}</strong> ${inv.label ? `<span class="fqg-muted">· ${esc(inv.label)}</span>` : ''}
-                  <span class="fqg-badge ${inv.active ? 'ok' : 'warn'}" style="margin-left:6px;">${inv.revoked ? '已吊销' : (inv.active ? '有效' : '已用尽/过期')}</span>
+                  <span class="fqg-badge ${inv.active ? 'ok' : 'warn'}" style="margin-left:6px;">${statusLabel}</span>
                 </div>
                 <div class="fqg-actions">
                   ${inv.active ? `<button class="fqg-btn small" data-action="copy-text" data-text="${esc(inv.joinToken)}" data-label="已复制加入令牌">复制令牌</button>` : ''}
-                  ${inv.active ? `<button class="fqg-btn small danger" data-action="revoke-invite" data-code="${esc(inv.code)}">吊销</button>` : ''}
+                  ${inv.active ? `<button class="fqg-btn small danger" data-action="revoke-invite" data-code="${esc(inv.code)}" ${uiState.busy ? 'disabled' : ''}>吊销</button>` : ''}
+                  ${!inv.active ? `<button class="fqg-btn small danger" data-action="remove-invite" data-code="${esc(inv.code)}" ${uiState.busy ? 'disabled' : ''}>移除</button>` : ''}
                 </div>
               </div>
               <div class="fqg-muted" style="margin-top:4px;">
                 Gemini: ${fmtLimit(inv.geminiWeeklyLimitPct)} · 3P: ${fmtLimit(inv.thirdPartyWeeklyLimitPct)} · 已用 ${inv.usedCount}/${inv.maxUses} · 过期：${fmtTime(inv.expiresAt)}
               </div>
             </div>
-          `).join('')}
+          `;
+          }).join('')}
         </div>
       `}
     </div>
@@ -1407,7 +1421,7 @@ function renderMasterPolicy(data) {
   };
   const up = p.updatePolicy || {};
   if (!uiState.pushUpdate.initialized) {
-    uiState.pushUpdate.minVersion = up.minRequiredVersion || data.pluginVersion || '1.3.3';
+    uiState.pushUpdate.minVersion = up.minRequiredVersion || data.pluginVersion || '1.3.4';
     uiState.pushUpdate.forceUpdate = up.forceUpdate !== undefined ? Boolean(up.forceUpdate) : true;
     uiState.pushUpdate.message = up.updateMessage || '';
     uiState.pushUpdate.initialized = true;
@@ -1586,7 +1600,7 @@ function renderMasterView(data) {
         </div>
       </div>
       <div class="fqg-actions">
-        <span class="fqg-badge">${esc(fmtVersion(data.pluginVersion || '1.3.3'))}</span>
+        <span class="fqg-badge">${esc(fmtVersion(data.pluginVersion || '1.3.4'))}</span>
         <button class="fqg-btn small" data-action="check-update" ${uiState.busy ? 'disabled' : ''}>检查更新</button>
         ${p.mode === 'shared_pool' ? `<button class="fqg-btn small" data-action="toggle-contribute" ${uiState.busy ? 'disabled' : ''}>${uiState.contribute.open ? '收起贡献' : '贡献/赠予额度'}</button>` : ''}
         <span class="fqg-badge info">母号管理</span>
@@ -1699,7 +1713,7 @@ function renderMemberView(data) {
         </div>
       </div>
       <div class="fqg-actions">
-        <span class="fqg-badge">${esc(fmtVersion(data.pluginVersion || '1.3.3'))}</span>
+        <span class="fqg-badge">${esc(fmtVersion(data.pluginVersion || '1.3.4'))}</span>
         <button class="fqg-btn small" data-action="check-update" ${uiState.busy ? 'disabled' : ''}>检查更新</button>
         ${statusBadge}
         <button class="fqg-btn small primary" data-action="sync-now" ${uiState.busy ? 'disabled' : ''}>${uiState.busy ? '同步中...' : '立即同步'}</button>
@@ -1716,7 +1730,17 @@ function renderMemberView(data) {
     ${headerHtml}
     ${renderUpdateBanner(data)}
     ${uiState.error ? `<div class="fqg-banner danger">${esc(uiState.error)}</div>` : ''}
-    ${!decision.allowed ? `<div class="fqg-banner danger">${esc(decision.reason)}</div>` : ''}
+    ${data.syncMeta?.lastSyncError && !data.syncMeta?.authRevoked ? `<div class="fqg-banner">同步警告：${esc(data.syncMeta.lastSyncError)}</div>` : ''}
+    ${!decision.allowed ? `
+      <div class="fqg-banner danger">
+        <div class="fqg-split">
+          <span style="flex:1;min-width:180px;">${esc(decision.reason)}</span>
+          ${(data.syncMeta?.authRevoked || decision.code === 'MEMBER_REVOKED') ? `
+            <button class="fqg-btn small danger" data-action="clear-revoked-token" ${uiState.busy ? 'disabled' : ''}>移除失效令牌并重新加入</button>
+          ` : ''}
+        </div>
+      </div>
+    ` : ''}
     ${decision.inOfflineGrace ? `<div class="fqg-banner">当前无法连接同步服务，已进入离线宽限模式（约剩余 ${decision.graceRemainingMinutes ?? 0} 分钟）。</div>` : ''}
     ${anyFree ? renderResetFreePoolSection(data) : ''}
 
@@ -1829,8 +1853,24 @@ root.addEventListener('click', async (ev) => {
     } else if (action === 'copy-text') {
       await copyText(btn.dataset.text || '', btn.dataset.label || '已复制');
     } else if (action === 'sync-now') {
-      await callAppTool('quota_app_sync_now', { collectUsage: true });
-      showToast('同步完成');
+      const res = await callAppTool('quota_app_sync_now', { collectUsage: true });
+      const sr = res?.lastSyncResult;
+      if (sr && !sr.ok) {
+        showToast(`同步失败：${sr.syncError || '请检查网络连接'}`, true);
+      } else if (sr?.rollovers?.length > 0) {
+        const names = sr.rollovers.map((b) => (b === 'thirdParty' ? 'Claude/GPT 3P' : 'Gemini')).join('、');
+        showToast(`同步完成：检测到 ${names} 额度重置，已重置家庭组全员用量`);
+      } else if (sr?.usageError) {
+        showToast(`已同步云端状态（本机额度采集失败：${sr.usageError}）`, true);
+      } else {
+        showToast('已同步最新额度状态');
+      }
+    } else if (action === 'clear-revoked-token') {
+      uiState.confirmActionKey = null;
+      await callAppTool('quota_app_disconnect', {});
+      uiState.setupTab = 'member';
+      showToast('已移除失效成员令牌，请粘贴新邀请令牌重新加入');
+      render();
     } else if (action === 'submit-master') {
       const workerUrl = document.getElementById('m-worker-url').value.trim();
       if (!workerUrl) { showToast('请填写 Cloudflare Worker 地址', true); return; }
@@ -1875,9 +1915,6 @@ root.addEventListener('click', async (ev) => {
       const paused = btn.dataset.paused === '1';
       await callAppTool('quota_app_update_member', { memberId: id, paused: !paused });
       showToast(!paused ? '已暂停该成员' : '已恢复该成员');
-    } else if (action === 'reset-member') {
-      await callAppTool('quota_app_update_member', { memberId: btn.dataset.id, resetUsage: true });
-      showToast('已重置该成员周用量');
     } else if (action === 'remove-member') {
       const key = `remove:${btn.dataset.id}`;
       if (uiState.confirmActionKey !== key) {
@@ -1903,8 +1940,37 @@ root.addEventListener('click', async (ev) => {
       });
       showToast('邀请令牌已生成');
     } else if (action === 'revoke-invite') {
-      await callAppTool('quota_app_revoke_invite', { code: btn.dataset.code });
+      const code = btn.dataset.code;
+      await callAppTool('quota_app_revoke_invite', { code });
+      if (uiState.lastCreatedInvite?.code === code) {
+        uiState.lastCreatedInvite = null;
+      }
       showToast('邀请码已吊销');
+      render();
+    } else if (action === 'remove-invite') {
+      const code = btn.dataset.code;
+      await callAppTool('quota_app_remove_invite', { code });
+      if (uiState.lastCreatedInvite?.code === code) {
+        uiState.lastCreatedInvite = null;
+      }
+      showToast('已移除失效邀请令牌');
+      render();
+    } else if (action === 'clear-inactive-invites') {
+      const key = 'clear-inactive-invites';
+      if (uiState.confirmActionKey !== key) {
+        uiState.confirmActionKey = key;
+        render();
+        return;
+      }
+      uiState.confirmActionKey = null;
+      const res = await callAppTool('quota_app_clear_inactive_invites', {});
+      const removedCodes = res?.lastInviteCleanup?.removedCodes || [];
+      if (uiState.lastCreatedInvite && removedCodes.includes(uiState.lastCreatedInvite.code)) {
+        uiState.lastCreatedInvite = null;
+      }
+      const count = res?.lastInviteCleanup?.removedCount ?? removedCodes.length;
+      showToast(`已清理 ${count} 个失效邀请令牌`);
+      render();
     } else if (action === 'save-policy') {
       await callAppTool('quota_app_update_policy', {
         familyName: document.getElementById('p-family-name').value.trim(),
@@ -1977,10 +2043,10 @@ root.addEventListener('click', async (ev) => {
       );
       render();
     } else if (action === 'up-fill-current') {
-      uiState.pushUpdate.minVersion = uiState.data?.pluginVersion || '1.3.3';
+      uiState.pushUpdate.minVersion = uiState.data?.pluginVersion || '1.3.4';
       render();
     } else if (action === 'push-force-update') {
-      const minRequiredVersion = document.getElementById('up-min-version')?.value.trim() || uiState.data?.pluginVersion || '1.3.3';
+      const minRequiredVersion = document.getElementById('up-min-version')?.value.trim() || uiState.data?.pluginVersion || '1.3.4';
       const forceUpdate = Boolean(document.getElementById('up-force-toggle')?.checked);
       const updateMessage = document.getElementById('up-message')?.value.trim() || '';
       uiState.pushUpdate = { minVersion: minRequiredVersion, forceUpdate, message: updateMessage, initialized: true };
@@ -2008,7 +2074,7 @@ root.addEventListener('click', async (ev) => {
       showToast(`已按远端最新版推送强制热更新 v${up?.minRequiredVersion || ''}`);
     } else if (action === 'clear-force-update') {
       await callAppTool('quota_app_push_update', {
-        minRequiredVersion: uiState.pushUpdate.minVersion || uiState.data?.pluginVersion || '1.3.3',
+        minRequiredVersion: uiState.pushUpdate.minVersion || uiState.data?.pluginVersion || '1.3.4',
         forceUpdate: false,
         updateMessage: uiState.pushUpdate.message || '',
       });
@@ -2143,12 +2209,26 @@ app.onhostcontextchanged = (ctx) => {
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 };
 
+async function pullCloudOnOpen() {
+  if (!uiState.data?.configured || uiState.busy) return;
+  try {
+    const res = await app.callServerTool({ name: 'quota_app_pull_cloud', arguments: {} });
+    if (!res?.isError && res?.structuredContent) {
+      uiState.data = res.structuredContent;
+      render();
+    }
+  } catch {
+    // silent on startup; local cache remains displayed
+  }
+}
+
 async function init() {
   await app.connect();
   const ctx = app.getHostContext();
   if (ctx?.theme) applyDocumentTheme(ctx.theme);
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
   await refreshState();
+  void pullCloudOnOpen();
 }
 
 init().catch((err) => {

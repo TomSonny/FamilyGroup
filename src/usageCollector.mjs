@@ -54,7 +54,9 @@ export function parseAgyUsageJson(rawObj) {
       const id = String(bucket.id || '').toLowerCase();
       const rem = typeof bucket.remaining_fraction === 'number' && Number.isFinite(bucket.remaining_fraction)
         ? Math.max(0, Math.min(1, bucket.remaining_fraction))
-        : null;
+        : (bucket.remaining_fraction === undefined && typeof bucket.reset_time === 'string' && bucket.reset_time.trim() !== ''
+            ? 0
+            : null);
       const reset = bucket.reset_time || null;
 
       if (id === 'gemini-weekly') {

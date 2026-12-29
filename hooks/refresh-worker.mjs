@@ -1,16 +1,17 @@
 import fs from 'node:fs';
 import {
   appendHookLog,
+  getCurrentPluginVersion,
   getPaths,
   loadConfig,
   loadState,
-  PLUGIN_VERSION,
   pruneOutboxByTurnIds,
   readOutbox,
   resolveDataDir,
   saveState,
 } from '../src/config.mjs';
 import { applyServerStateSnapshot } from '../src/manager.mjs';
+import { evaluateLocalDecision } from '../src/policyEngine.mjs';
 import { createSyncClient, SyncHttpError } from '../src/syncClient.mjs';
 import { collectAgyUsage } from '../src/usageCollector.mjs';
 
@@ -52,7 +53,7 @@ async function run() {
         events: outbox,
         snapshot,
         fromHook: true,
-        clientVersion: PLUGIN_VERSION,
+        clientVersion: getCurrentPluginVersion(),
       }, 6000);
 
       const confirmed = new Set([...(rep.acceptedTurnIds || []), ...(rep.duplicateTurnIds || [])]);
@@ -60,12 +61,36 @@ async function run() {
         pruneOutboxByTurnIds(dataDir, confirmed);
         subtractConfirmedPending(state, outbox, confirmed);
       }
+      if (readOutbox(dataDir, 1).length === 0) {
+        state.localOfflinePending = {
+          gemini: { costUnits: 0, tokens: 0 },
+          thirdParty: { costUnits: 0, tokens: 0 },
+        };
+      }
       applyServerStateSnapshot(state, rep);
+      if (config.role === 'master') {
+        const full = await client.getState(5000);
+        applyServerStateSnapshot(state, full);
+      }
+      state.cachedDecision = evaluateLocalDecision({
+        config,
+        state,
+        nowMs: Date.now(),
+        isOffline: false,
+        pluginVersion: getCurrentPluginVersion(),
+      });
       saveState(dataDir, state);
       appendHookLog(dataDir, `refresh-worker synced (events=${outbox.length}, snapshot=${Boolean(snapshot)})`);
     } else {
       const full = await client.getState(5000);
       applyServerStateSnapshot(state, full);
+      state.cachedDecision = evaluateLocalDecision({
+        config,
+        state,
+        nowMs: Date.now(),
+        isOffline: false,
+        pluginVersion: getCurrentPluginVersion(),
+      });
       saveState(dataDir, state);
       appendHookLog(dataDir, 'refresh-worker pulled state');
     }

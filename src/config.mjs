@@ -12,7 +12,7 @@ function readPluginVersion() {
   } catch {
     // fallback below
   }
-  return '1.3.3';
+  return '1.3.4';
 }
 export function getCurrentPluginVersion() {
   return readPluginVersion();

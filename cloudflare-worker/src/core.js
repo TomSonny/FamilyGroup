@@ -109,14 +109,14 @@ function sanitizeUpdatePolicyPatch(currentPolicy, patch, callerName, nowIso) {
     } else {
       const normalized = normalizeSemver(patch.minRequiredVersion);
       if (!normalized) {
-        return { ok: false, error: 'minRequiredVersion 必须为有效的三段版本号（如 1.3.3）。', code: 'INVALID_VERSION' };
+        return { ok: false, error: 'minRequiredVersion 必须为有效的三段版本号（如 1.3.4）。', code: 'INVALID_VERSION' };
       }
       minRequiredVersion = normalized;
     }
   }
   const forceUpdate = patch.forceUpdate === undefined ? base.forceUpdate : Boolean(patch.forceUpdate);
   if (forceUpdate && !minRequiredVersion) {
-    return { ok: false, error: '开启强制更新时必须指定最低版本号（如 1.3.3）。', code: 'MISSING_MIN_VERSION' };
+    return { ok: false, error: '开启强制更新时必须指定最低版本号（如 1.3.4）。', code: 'MISSING_MIN_VERSION' };
   }
   const updateMessage = patch.updateMessage === undefined
     ? base.updateMessage
@@ -235,6 +235,19 @@ function sanitizeMemberView(state, member, { forSelfCaller = false, callerVersio
   };
 }
 
+function isInviteActive(inv, nowMs = Date.now()) {
+  if (!inv || typeof inv !== 'object') return false;
+  return !inv.revoked && inv.usedCount < inv.maxUses && (!inv.expiresAt || Date.parse(inv.expiresAt) > nowMs);
+}
+
+function getInviteStatus(inv, nowMs = Date.now()) {
+  if (!inv || typeof inv !== 'object') return 'expired';
+  if (inv.revoked) return 'revoked';
+  if (inv.usedCount >= inv.maxUses) return 'exhausted';
+  if (inv.expiresAt && Date.parse(inv.expiresAt) <= nowMs) return 'expired';
+  return 'active';
+}
+
 function buildPoolView(state, nowMs = Date.now()) {
   const out = {};
   for (const b of BUCKETS) {
@@ -267,6 +280,11 @@ function buildPoolView(state, nowMs = Date.now()) {
       masterFiveHourResetTime: p.masterFiveHourResetTime || p.fiveHourResetTime || null,
       masterFiveHourSnapshotAt: p.masterFiveHourSnapshotAt || p.lastSnapshotAt || null,
       cycleResetTime: p.cycleResetTime || null,
+      cycleStartRemainingPct: roundPct((typeof p.cycleStartRemainingFraction === 'number' && Number.isFinite(p.cycleStartRemainingFraction) ? p.cycleStartRemainingFraction : 1) * 100),
+      lastCalibratedAt: p.lastCalibratedAt || p.lastSnapshotAt || null,
+      lastCalibrationDeltaPct: roundPct(p.lastCalibrationDeltaPct || 0),
+      lastRolloverAt: p.lastRolloverAt || null,
+      lastRolloverReason: p.lastRolloverReason || null,
       lastSnapshotAt: p.lastSnapshotAt || null,
       lastSnapshotBy: p.lastSnapshotBy || null,
       pctPerCostUnit: p.pctPerCostUnit,
@@ -334,6 +352,11 @@ function buildScopedStateResponse(state, caller, { callerVersion = null, env = {
   const isMaster = caller.role === 'master';
   const poolState = buildPoolView(state, nowMs);
   const selfView = sanitizeMemberView(state, caller, { forSelfCaller: true, callerVersion, env });
+  const decision = evaluateMemberDecision(state, caller, {
+    nowIso,
+    clientVersion: callerVersion,
+    env,
+  });
 
   const base = {
     familyId: state.familyId,
@@ -345,6 +368,7 @@ function buildScopedStateResponse(state, caller, { callerVersion = null, env = {
     },
     poolState,
     memberState: selfView,
+    decision,
     peers: buildPeersView(state, caller, env),
     contributions: (state.contributions || []).slice(0, 20),
     role: caller.role,
@@ -367,7 +391,8 @@ function buildScopedStateResponse(state, caller, { callerVersion = null, env = {
     expiresAt: inv.expiresAt,
     createdAt: inv.createdAt,
     revoked: Boolean(inv.revoked),
-    active: !inv.revoked && inv.usedCount < inv.maxUses && (!inv.expiresAt || Date.parse(inv.expiresAt) > Date.now()),
+    status: getInviteStatus(inv, nowMs),
+    active: isInviteActive(inv, nowMs),
   }));
 
   return {
@@ -383,30 +408,55 @@ function buildScopedStateResponse(state, caller, { callerVersion = null, env = {
 function normalizeSnapshotInput(snapshot) {
   if (!snapshot || typeof snapshot !== 'object') return null;
 
+  const snapCapturedAt = typeof snapshot.capturedAt === 'string' && snapshot.capturedAt.trim()
+    ? snapshot.capturedAt.trim()
+    : null;
+
   // Accept already-normalized shape: { gemini: { weeklyRemainingFraction, ... }, thirdParty: { ... } }
   if (snapshot.gemini || snapshot.thirdParty) {
-    return snapshot;
+    const out = {};
+    for (const b of BUCKETS) {
+      if (snapshot[b] && typeof snapshot[b] === 'object') {
+        out[b] = {
+          ...snapshot[b],
+          ...(snapCapturedAt && !snapshot[b].capturedAt ? { capturedAt: snapCapturedAt } : {}),
+        };
+      }
+    }
+    if (snapCapturedAt) out.capturedAt = snapCapturedAt;
+    return out;
   }
 
   // Also accept raw `agy usage --json` shape directly
   const groups = snapshot?.command?.data?.groups || snapshot?.groups;
   if (!Array.isArray(groups)) return null;
 
+  const resolveRem = (bucket) => {
+    if (typeof bucket.remaining_fraction === 'number' && Number.isFinite(bucket.remaining_fraction)) {
+      return bucket.remaining_fraction;
+    }
+    if (bucket.remaining_fraction === undefined && typeof bucket.reset_time === 'string' && bucket.reset_time.trim() !== '') {
+      return 0;
+    }
+    return bucket.remaining_fraction;
+  };
+
   const out = {};
   for (const g of groups) {
     for (const bucket of g.buckets || []) {
       const id = String(bucket.id || '').toLowerCase();
       if (id === 'gemini-weekly') {
-        out.gemini = { ...(out.gemini || {}), weeklyRemainingFraction: bucket.remaining_fraction, weeklyResetTime: bucket.reset_time || null };
+        out.gemini = { ...(out.gemini || {}), weeklyRemainingFraction: resolveRem(bucket), weeklyResetTime: bucket.reset_time || null };
       } else if (id === 'gemini-5h') {
-        out.gemini = { ...(out.gemini || {}), fiveHourRemainingFraction: bucket.remaining_fraction, fiveHourResetTime: bucket.reset_time || null };
+        out.gemini = { ...(out.gemini || {}), fiveHourRemainingFraction: resolveRem(bucket), fiveHourResetTime: bucket.reset_time || null };
       } else if (id === '3p-weekly') {
-        out.thirdParty = { ...(out.thirdParty || {}), weeklyRemainingFraction: bucket.remaining_fraction, weeklyResetTime: bucket.reset_time || null };
+        out.thirdParty = { ...(out.thirdParty || {}), weeklyRemainingFraction: resolveRem(bucket), weeklyResetTime: bucket.reset_time || null };
       } else if (id === '3p-5h') {
-        out.thirdParty = { ...(out.thirdParty || {}), fiveHourRemainingFraction: bucket.remaining_fraction, fiveHourResetTime: bucket.reset_time || null };
+        out.thirdParty = { ...(out.thirdParty || {}), fiveHourRemainingFraction: resolveRem(bucket), fiveHourResetTime: bucket.reset_time || null };
       }
     }
   }
+  if (snapCapturedAt) out.capturedAt = snapCapturedAt;
   return out;
 }
 
@@ -505,7 +555,7 @@ export class FamilyGroupController {
     const pathname = url.pathname.replace(/\/+$/, '') || '/';
 
     if (method === 'GET' && pathname === '/healthz') {
-      return jsonResponse({ ok: true, service: 'family-quota-guard-sync', version: '1.3.3' });
+      return jsonResponse({ ok: true, service: 'family-quota-guard-sync', version: '1.3.4' });
     }
 
     // POST /api/families/init
@@ -539,8 +589,24 @@ export class FamilyGroupController {
     const headerVer = (request.headers.get('x-fqg-client-version') || '').trim().slice(0, 32);
 
     if (method === 'GET' && subPath === 'state') {
+      const nowIso = new Date().toISOString();
+      const nowMs = Date.parse(nowIso) || Date.now();
+      let dirty = false;
       if (headerVer && headerVer !== caller.clientVersion) {
         caller.clientVersion = headerVer;
+        dirty = true;
+      }
+      for (const b of BUCKETS) {
+        if (latchFreePoolWindow(state, b, nowIso)) {
+          dirty = true;
+        }
+      }
+      const lastSeenMs = caller.lastSeenAt ? Date.parse(caller.lastSeenAt) : NaN;
+      if (!Number.isFinite(lastSeenMs) || nowMs - lastSeenMs > 60_000) {
+        caller.lastSeenAt = nowIso;
+        dirty = true;
+      }
+      if (dirty) {
         await this.saveState(state);
       }
       return jsonResponse({
@@ -582,9 +648,12 @@ export class FamilyGroupController {
     if (method === 'POST' && subPath === 'invites') {
       return this.handleCreateInvite(request, state, caller);
     }
+    if (method === 'DELETE' && subPath === 'invites') {
+      return this.handleClearInactiveInvites(state, caller);
+    }
     const inviteMatch = subPath.match(/^invites\/([^/]+)$/);
     if (method === 'DELETE' && inviteMatch) {
-      return this.handleRevokeInvite(state, decodeURIComponent(inviteMatch[1]), caller);
+      return this.handleRevokeInvite(request, state, decodeURIComponent(inviteMatch[1]), caller);
     }
 
     const memberMatch = subPath.match(/^members\/([^/]+)$/);
@@ -887,6 +956,19 @@ export class FamilyGroupController {
       }
 
       const bucket = evt.bucket ? normalizeBucket(evt.bucket) : classifyModelBucket(evt.model);
+      // Skip events from before the latest rollover in this bucket while acknowledging turnId.
+      const rolloverMs = state.pool?.[bucket]?.lastRolloverAt ? Date.parse(state.pool[bucket].lastRolloverAt) : NaN;
+      if (Number.isFinite(rolloverMs) && Number.isFinite(evtMs) && evtMs < rolloverMs - 5_000) {
+        seenSet.add(turnId);
+        state.seenTurnIds.push(turnId);
+        if (state.seenTurnIds.length > 500) {
+          const dropped = state.seenTurnIds.shift();
+          seenSet.delete(dropped);
+        }
+        acceptedTurnIds.push(turnId);
+        continue;
+      }
+
       if (!caller.buckets[bucket]) caller.buckets[bucket] = createEmptyBucketStats();
       const mb = caller.buckets[bucket];
 
@@ -913,12 +995,19 @@ export class FamilyGroupController {
     }
 
     const rollovers = [];
+    const rolloverDetails = [];
     const normSnap = normalizeSnapshotInput(body.snapshot);
     if (normSnap) {
       for (const b of BUCKETS) {
         if (normSnap[b]) {
-          const res = reconcileBucketSnapshot(state, caller, b, normSnap[b], nowIso);
-          if (res.rolledOver) rollovers.push(b);
+          const snapBucket = normSnap.capturedAt && !normSnap[b].capturedAt
+            ? { ...normSnap[b], capturedAt: normSnap.capturedAt }
+            : normSnap[b];
+          const res = reconcileBucketSnapshot(state, caller, b, snapBucket, nowIso);
+          if (res.rolledOver) {
+            rollovers.push(b);
+            if (res.detail) rolloverDetails.push(res.detail);
+          }
         }
       }
     }
@@ -943,6 +1032,7 @@ export class FamilyGroupController {
       acceptedTurnIds,
       duplicateTurnIds,
       rollovers,
+      rolloverDetails,
       allowed: decision.allowed,
       decision,
       serverTime: nowIso,
@@ -1060,19 +1150,97 @@ export class FamilyGroupController {
         expiresAt: invite.expiresAt,
         createdAt: invite.createdAt,
         revoked: false,
+        status: 'active',
         active: true,
       },
-      state: buildScopedStateResponse(state, caller),
+      state: buildScopedStateResponse(state, caller, { callerVersion: caller.clientVersion, env: this.env }),
     }, 201);
   }
 
-  async handleRevokeInvite(state, code, caller) {
+  async handleRevokeInvite(request, state, code, caller) {
+    const url = new URL(request.url);
+    const purge = url.searchParams.get('purge') === '1' || url.searchParams.get('purge') === 'true';
     const normalized = String(code || '').toUpperCase();
     const invite = state.invites?.[normalized];
     if (!invite) return errorResponse('未找到该邀请码。', 404, 'INVITE_NOT_FOUND');
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    if (purge) {
+      if (isInviteActive(invite, nowMs)) {
+        return errorResponse('该邀请令牌仍然有效，请先吊销后再移除。', 400, 'INVITE_STILL_ACTIVE');
+      }
+      delete state.invites[normalized];
+      pushCapped(
+        state.events,
+        {
+          id: generateId('evt'),
+          type: 'invite_removed',
+          memberId: caller.memberId,
+          message: `母号移除了失效邀请令牌 ${normalized}${invite.label ? `（${invite.label}）` : ''}。`,
+          timestamp: nowIso,
+        },
+        100
+      );
+      await this.saveState(state);
+      return jsonResponse({
+        ok: true,
+        removed: normalized,
+        state: buildScopedStateResponse(state, caller, { callerVersion: caller.clientVersion, env: this.env }),
+      });
+    }
+
     invite.revoked = true;
+    pushCapped(
+      state.events,
+      {
+        id: generateId('evt'),
+        type: 'invite_revoked',
+        memberId: caller.memberId,
+        message: `母号吊销了邀请码 ${normalized}${invite.label ? `（${invite.label}）` : ''}。`,
+        timestamp: nowIso,
+      },
+      100
+    );
     await this.saveState(state);
-    return jsonResponse({ ok: true, revoked: normalized, state: buildScopedStateResponse(state, caller) });
+    return jsonResponse({
+      ok: true,
+      revoked: normalized,
+      state: buildScopedStateResponse(state, caller, { callerVersion: caller.clientVersion, env: this.env }),
+    });
+  }
+
+  async handleClearInactiveInvites(state, caller) {
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const removedCodes = [];
+    for (const [code, inv] of Object.entries(state.invites || {})) {
+      if (!isInviteActive(inv, nowMs)) {
+        removedCodes.push(code);
+        delete state.invites[code];
+      }
+    }
+    if (removedCodes.length > 0) {
+      pushCapped(
+        state.events,
+        {
+          id: generateId('evt'),
+          type: 'invites_cleaned',
+          memberId: caller.memberId,
+          removedCount: removedCodes.length,
+          message: `母号批量清理了 ${removedCodes.length} 个失效邀请令牌。`,
+          timestamp: nowIso,
+        },
+        100
+      );
+      await this.saveState(state);
+    }
+    return jsonResponse({
+      ok: true,
+      removedCount: removedCodes.length,
+      removedCodes,
+      state: buildScopedStateResponse(state, caller, { callerVersion: caller.clientVersion, env: this.env }),
+    });
   }
 
   async handleUpdateMember(request, state, targetMemberId, caller) {
@@ -1103,19 +1271,11 @@ export class FamilyGroupController {
       changes.push(target.paused ? '已暂停' : '已恢复');
     }
     if (body.resetUsage) {
-      const targetBuckets = body.resetBucket ? [normalizeBucket(body.resetBucket)] : BUCKETS;
-      for (const b of targetBuckets) {
-        const prev = target.buckets?.[b] || createEmptyBucketStats();
-        target.buckets[b] = {
-          ...createEmptyBucketStats(),
-          ownRemainingFraction: prev.ownRemainingFraction,
-          ownResetTime: prev.ownResetTime,
-          contributedToFreePoolPct: prev.contributedToFreePoolPct || 0,
-          giftedOutPct: prev.giftedOutPct || 0,
-          giftedInPct: prev.giftedInPct || 0,
-        };
-      }
-      changes.push(`已重置用量(${targetBuckets.join(',')})`);
+      return errorResponse(
+        '手动重置成员用量功能已移除，成员额度由云端根据实际查询余量自动校准，并在官方/自然/重置卡重置时自动全员重置。',
+        400,
+        'MANUAL_RESET_REMOVED'
+      );
     }
 
     pushCapped(
@@ -1134,7 +1294,7 @@ export class FamilyGroupController {
     return jsonResponse({
       ok: true,
       member: sanitizeMemberView(state, target),
-      state: buildScopedStateResponse(state, caller),
+      state: buildScopedStateResponse(state, caller, { callerVersion: caller.clientVersion, env: this.env }),
     });
   }
 
@@ -1159,7 +1319,11 @@ export class FamilyGroupController {
     );
 
     await this.saveState(state);
-    return jsonResponse({ ok: true, removedMemberId: targetMemberId, state: buildScopedStateResponse(state, caller) });
+    return jsonResponse({
+      ok: true,
+      removedMemberId: targetMemberId,
+      state: buildScopedStateResponse(state, caller, { callerVersion: caller.clientVersion, env: this.env }),
+    });
   }
 
   async handleUpdatePolicy(request, state, caller) {
@@ -1357,7 +1521,7 @@ export class FamilyGroupController {
       if (latest.ok && latest.remoteVersion) {
         minRequiredVersion = latest.remoteVersion;
       } else if (!minRequiredVersion) {
-        minRequiredVersion = normalizeSemver(caller.clientVersion) || '1.3.3';
+        minRequiredVersion = normalizeSemver(caller.clientVersion) || '1.3.4';
       }
     }
 

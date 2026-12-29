@@ -127,7 +127,7 @@ export function createQuotaMcpServer() {
     },
     async ({ collectUsage }) => {
       try {
-        const status = await manager.syncNow({ collectUsage: Boolean(collectUsage) });
+        const status = await manager.syncNow({ collectUsage: collectUsage !== false });
         return okModel(manager.getSafeSummaryForModel(status));
       } catch (err) {
         return errResult(err);
@@ -220,18 +220,46 @@ export function createQuotaMcpServer() {
   );
 
   server.registerTool(
+    'quota_remove_invalid_invites',
+    {
+      title: 'Remove Invalid Member Invite Tokens',
+      description: '母号移除成员失效邀请令牌（已吊销、已用尽或已过期的邀请码）：传入 code 移除单个失效令牌，留空则一键清理全部失效令牌。',
+      inputSchema: {
+        code: z.string().optional().describe('可选：要移除的单个失效邀请码；留空则批量移除全部失效令牌'),
+      },
+    },
+    async ({ code }) => {
+      try {
+        if (code && code.trim()) {
+          const { removed, status } = await manager.removeInvite(code.trim());
+          return okModel({
+            removed,
+            summary: manager.getSafeSummaryForModel(status),
+          });
+        }
+        const { removedCount, removedCodes, status } = await manager.clearInactiveInvites();
+        return okModel({
+          removedCount,
+          removedCodes,
+          summary: manager.getSafeSummaryForModel(status),
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
     'quota_manage_member',
     {
       title: 'Manage Family Member',
-      description: '母号调整成员周额度阈值、暂停/恢复、手动重置用量或移除成员。',
+      description: '母号调整成员周额度阈值、暂停/恢复或移除成员（成员用量由云端按实际查询余量自动异步校准，官方/自然/重置卡重置时自动全员重置）。',
       inputSchema: {
         memberId: z.string(),
         displayName: z.string().optional(),
         geminiWeeklyLimitPct: z.number().min(0).max(100).nullable().optional(),
         thirdPartyWeeklyLimitPct: z.number().min(0).max(100).nullable().optional(),
         paused: z.boolean().optional(),
-        resetUsage: z.boolean().optional(),
-        resetBucket: z.enum(['gemini', 'thirdParty']).optional(),
         remove: z.boolean().optional(),
       },
     },
@@ -440,6 +468,24 @@ export function createQuotaMcpServer() {
   );
 
   server.registerTool(
+    'quota_app_pull_cloud',
+    {
+      title: 'App Pull Cloud State',
+      description: 'App-only: pull latest family state from Cloudflare Worker and trigger async background quota calibration.',
+      inputSchema: {},
+      _meta: APP_ONLY,
+    },
+    async () => {
+      try {
+        const status = await manager.pullCloudState({ triggerAsyncCalibration: true });
+        return okApp(status, 'Cloud state pulled');
+      } catch (err) {
+        return errResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
     'quota_app_sync_now',
     {
       title: 'App Sync Now',
@@ -451,7 +497,7 @@ export function createQuotaMcpServer() {
     },
     async ({ collectUsage }) => {
       try {
-        const status = await manager.syncNow({ collectUsage: Boolean(collectUsage) });
+        const status = await manager.syncNow({ collectUsage: collectUsage !== false });
         return okApp(status, 'Synced');
       } catch (err) {
         return errResult(err);
@@ -554,18 +600,52 @@ export function createQuotaMcpServer() {
   );
 
   server.registerTool(
+    'quota_app_remove_invite',
+    {
+      title: 'App Remove Invalid Invite',
+      description: 'App-only: remove a single inactive invite token.',
+      inputSchema: { code: z.string() },
+      _meta: APP_ONLY,
+    },
+    async ({ code }) => {
+      try {
+        const { removed, status } = await manager.removeInvite(code);
+        return okApp({ ...status, lastInviteRemoved: removed }, 'Invite removed');
+      } catch (err) {
+        return errResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    'quota_app_clear_inactive_invites',
+    {
+      title: 'App Clear Inactive Invites',
+      description: 'App-only: batch remove all inactive (revoked/exhausted/expired) invite tokens.',
+      inputSchema: {},
+      _meta: APP_ONLY,
+    },
+    async () => {
+      try {
+        const { removedCount, removedCodes, status } = await manager.clearInactiveInvites();
+        return okApp({ ...status, lastInviteCleanup: { removedCount, removedCodes } }, 'Inactive invites cleared');
+      } catch (err) {
+        return errResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
     'quota_app_update_member',
     {
       title: 'App Update Member',
-      description: 'App-only: update member limits, pause state, reset usage, or remove member.',
+      description: 'App-only: update member limits, pause state, or remove member.',
       inputSchema: {
         memberId: z.string(),
         displayName: z.string().optional(),
         geminiWeeklyLimitPct: z.number().min(0).max(100).nullable().optional(),
         thirdPartyWeeklyLimitPct: z.number().min(0).max(100).nullable().optional(),
         paused: z.boolean().optional(),
-        resetUsage: z.boolean().optional(),
-        resetBucket: z.enum(['gemini', 'thirdParty']).optional(),
         remove: z.boolean().optional(),
       },
       _meta: APP_ONLY,

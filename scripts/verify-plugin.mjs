@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { FamilyGroupController } from '../cloudflare-worker/src/core.js';
 import { createInitialFamilyState, createEmptyBucketStats, reconcileBucketSnapshot } from '../cloudflare-worker/src/attribution.js';
 import { QuotaManager } from '../src/manager.mjs';
-import { collectAgyUsage } from '../src/usageCollector.mjs';
+import { collectAgyUsage, parseAgyUsageJson } from '../src/usageCollector.mjs';
 import { encodeJoinToken, decodeJoinToken, readOutbox } from '../src/config.mjs';
 import { extractNewTranscriptEvents } from '../src/transcriptParser.mjs';
 import { applyHotUpdate, checkForUpdate, compareSemver } from '../src/updater.mjs';
@@ -208,6 +208,16 @@ async function runMcpSmokeTest(dataDir) {
     assert.ok(toolNames.includes('quota_app_push_update'), 'missing quota_app_push_update');
     assert.ok(toolNames.includes('quota_app_check_update'), 'missing quota_app_check_update');
     assert.ok(toolNames.includes('quota_app_apply_update'), 'missing quota_app_apply_update');
+    assert.ok(toolNames.includes('quota_remove_invalid_invites'), 'missing quota_remove_invalid_invites');
+    assert.ok(toolNames.includes('quota_app_remove_invite'), 'missing quota_app_remove_invite');
+    assert.ok(toolNames.includes('quota_app_clear_inactive_invites'), 'missing quota_app_clear_inactive_invites');
+    assert.ok(toolNames.includes('quota_app_pull_cloud'), 'missing quota_app_pull_cloud');
+    const manageTool = toolsRes.tools.find((t) => t.name === 'quota_manage_member');
+    assert.equal(manageTool.inputSchema?.properties?.resetUsage, undefined, 'quota_manage_member must not expose resetUsage');
+    assert.equal(manageTool.inputSchema?.properties?.resetBucket, undefined, 'quota_manage_member must not expose resetBucket');
+    const appUpdateMemberTool = toolsRes.tools.find((t) => t.name === 'quota_app_update_member');
+    assert.equal(appUpdateMemberTool.inputSchema?.properties?.resetUsage, undefined, 'quota_app_update_member must not expose resetUsage');
+    assert.equal(appUpdateMemberTool.inputSchema?.properties?.resetBucket, undefined, 'quota_app_update_member must not expose resetBucket');
     const dashTool = toolsRes.tools.find((t) => t.name === 'quota_open_dashboard');
     assert.equal(dashTool._meta?.ui?.resourceUri, 'ui://family-quota/dashboard.html');
     assert.ok(Array.isArray(dashTool._meta?.['com.google.antigravity/ui']?.entrypoints));
@@ -255,6 +265,14 @@ async function main() {
     assert.ok(html.includes('quota_app_push_update'), 'dist/dashboard.html missing quota_app_push_update');
     assert.ok(html.includes('contrib-range'), 'dist/dashboard.html missing contrib-range');
     assert.ok(html.includes('push-force-update'), 'dist/dashboard.html missing push-force-update');
+    assert.ok(html.includes('quota_app_remove_invite'), 'dist/dashboard.html missing quota_app_remove_invite');
+    assert.ok(html.includes('quota_app_clear_inactive_invites'), 'dist/dashboard.html missing quota_app_clear_inactive_invites');
+    assert.ok(html.includes('clear-inactive-invites'), 'dist/dashboard.html missing clear-inactive-invites');
+    assert.ok(html.includes('remove-invite'), 'dist/dashboard.html missing remove-invite');
+    assert.ok(html.includes('clear-revoked-token'), 'dist/dashboard.html missing clear-revoked-token');
+    assert.ok(html.includes('quota_app_pull_cloud'), 'dist/dashboard.html missing quota_app_pull_cloud');
+    assert.ok(!html.includes('reset-member'), 'dist/dashboard.html must not contain reset-member button');
+    assert.ok(!html.includes('重置用量'), 'dist/dashboard.html must not contain 重置用量 label');
     assert.ok(!html.includes('m-floor-gemini'), 'dist/dashboard.html should not contain m-floor-gemini');
     assert.ok(!html.includes('p-floor-g'), 'dist/dashboard.html should not contain p-floor-g');
     assert.ok(!html.includes('p-freepool-floor'), 'dist/dashboard.html should not contain p-freepool-floor');
@@ -568,10 +586,17 @@ async function main() {
         token: masterToken,
         body: { mode: 'shared_pool', offlinePolicy: { mode: 'grace_strict', graceMinutes: 10 } },
       });
+      const rejectedReset = await api(mock.url, `/api/families/fam_e2e/members/${memberIdA}`, {
+        method: 'PATCH',
+        token: masterToken,
+        body: { resetUsage: true },
+      });
+      assert.equal(rejectedReset.status, 400);
+      assert.equal(rejectedReset.data.code, 'MANUAL_RESET_REMOVED');
       await api(mock.url, `/api/families/fam_e2e/members/${memberIdA}`, {
         method: 'PATCH',
         token: masterToken,
-        body: { geminiWeeklyLimitPct: 80, resetUsage: true },
+        body: { geminiWeeklyLimitPct: 80 },
       });
       // Refresh member cache online once
       const stReset = JSON.parse(fs.readFileSync(path.join(memberDataDir, 'state.json'), 'utf8'));
@@ -2018,15 +2043,15 @@ async function main() {
       assert.equal(upgradedAuth.data.memberState.legacyForceUpdateShim, undefined);
       assert.equal(upgradedAuth.data.memberState.updateRequired, false);
 
-      // Master pushes future v1.3.4 -> local v1.3.3 hook blocks with UPDATE_REQUIRED without legacy shim,
+      // Master pushes future v1.3.5 -> local v1.3.4 hook blocks with UPDATE_REQUIRED without legacy shim,
       // PreToolUse still exempts quota_hot_update and quota_open_dashboard while denying other tools
       await api(upMock.url, '/api/families/fam_up/updates/push', {
         method: 'POST', token: upMasterTok,
-        body: { minRequiredVersion: '1.3.4', forceUpdate: true, updateMessage: '未来版本' },
+        body: { minRequiredVersion: '1.3.5', forceUpdate: true, updateMessage: '未来版本' },
       });
       const futureAuth = await api(upMock.url, '/api/families/fam_up/authorize', {
         method: 'POST', token: upMemTok,
-        body: { modelName: 'gemini-4-neon', hookVersion: '1.3.3' },
+        body: { modelName: 'gemini-4-neon', hookVersion: '1.3.4' },
       });
       assert.equal(futureAuth.data.allowed, false);
       assert.equal(futureAuth.data.code, 'UPDATE_REQUIRED');
@@ -2047,7 +2072,7 @@ async function main() {
       const preUpBlock = await runHook('PreInvocation', { conversationId: 'conv-up', invocationNum: 0, modelName: 'gemini-4-neon' }, upDataDir);
       assertStrictPreInvocationSchema(preUpBlock.parsed);
       assert.equal(preUpBlock.parsed.terminationBehavior, 'terminate');
-      assert.ok(preUpBlock.parsed.injectSteps[0].errorMessage.userMessage.includes('1.3.4'));
+      assert.ok(preUpBlock.parsed.injectSteps[0].errorMessage.userMessage.includes('1.3.5'));
 
       const toolOther = await runHook('PreToolUse', { toolCall: { name: 'run_command', args: {} } }, upDataDir);
       assert.equal(toolOther.parsed.decision, 'deny');
@@ -2057,7 +2082,7 @@ async function main() {
       // Clearing forceUpdate immediately unblocks
       await api(upMock.url, '/api/families/fam_up/updates/push', {
         method: 'POST', token: upMasterTok,
-        body: { minRequiredVersion: '1.3.4', forceUpdate: false },
+        body: { minRequiredVersion: '1.3.5', forceUpdate: false },
       });
       const clearedAuth = await api(upMock.url, '/api/families/fam_up/authorize', {
         method: 'POST', token: upMemTok,
@@ -2068,6 +2093,482 @@ async function main() {
       await upMock.close();
     }
     logPass('7g. Mandatory hot-update push E2E: RBAC, v1.3.1 legacy shim (non-mutating), UPDATE_REQUIRED hook block, exempt self-tools, upgrade unlock');
+
+    // 7h. Non-natural reset detection & Member/Master syncNow E2E (v1.3.4)
+    // 1. Proto3 zero-omission in parseAgyUsageJson
+    const protoZeroSnap = parseAgyUsageJson({
+      groups: [{
+        name: 'Gemini',
+        buckets: [
+          { id: 'gemini-weekly', reset_time: '2026-12-31T12:00:00Z' },
+          { id: 'gemini-5h', remaining_fraction: 0.5, reset_time: '2026-12-29T18:00:00Z' },
+        ],
+      }],
+    });
+    assert.equal(protoZeroSnap.gemini.weeklyRemainingFraction, 0, 'Proto3 omitted remaining_fraction with reset_time must parse as 0');
+
+    const nnMock = await startMockWorkerServer();
+    try {
+      const rFar = new Date(Date.now() + 5 * 86400_000).toISOString();
+      const rEarlier = new Date(Date.now() + 2 * 86400_000).toISOString();
+      const rNewAfterReset = new Date(Date.now() + 6 * 86400_000).toISOString();
+
+      const nnInit = await api(nnMock.url, '/api/families/init', {
+        method: 'POST',
+        body: {
+          familyId: 'fam_nn',
+          displayName: '母号',
+          snapshot: {
+            gemini: { weeklyRemainingFraction: 1.0, weeklyResetTime: rFar },
+            thirdParty: { weeklyRemainingFraction: 1.0, weeklyResetTime: rFar },
+          },
+        },
+      });
+      const nnMasterTok = nnInit.data.masterToken;
+      const nnMasterId = nnInit.data.masterMemberId;
+      const nnInv = await api(nnMock.url, '/api/families/fam_nn/invites', {
+        method: 'POST', token: nnMasterTok,
+        body: { geminiWeeklyLimitPct: 20, thirdPartyWeeklyLimitPct: 50, maxUses: 2 },
+      });
+      const nnJoinA = await api(nnMock.url, '/api/families/fam_nn/join', {
+        method: 'POST', body: { inviteCode: nnInv.data.invite.code, displayName: '成员A' },
+      });
+      const nnJoinB = await api(nnMock.url, '/api/families/fam_nn/join', {
+        method: 'POST', body: { inviteCode: nnInv.data.invite.code, displayName: '成员B' },
+      });
+      const nnTokA = nnJoinA.data.memberToken;
+      const nnIdA = nnJoinA.data.memberId;
+      const nnTokB = nnJoinB.data.memberToken;
+      const nnIdB = nnJoinB.data.memberId;
+
+      // 2. Small 1% usage (1.0 -> 0.99) then Member A reports 100% with weeklyResetTime: null (proto3 omission)
+      await api(nnMock.url, '/api/families/fam_nn/report', {
+        method: 'POST', token: nnTokA,
+        body: {
+          events: [{ turnId: 'nn-a1', bucket: 'gemini', costUnits: 500, inputTokens: 100, outputTokens: 20, timestamp: new Date().toISOString() }],
+          snapshot: { gemini: { weeklyRemainingFraction: 0.99, weeklyResetTime: rFar } },
+        },
+      });
+      // Also seed an open anomaly & tiny usage on Master/B
+      const nnRaw1 = await nnMock.storage.get('family_state_v1');
+      nnRaw1.members[nnMasterId].buckets.gemini.attributedUsedPct = 2;
+      nnRaw1.members[nnIdB].buckets.gemini.attributedUsedPct = 3;
+      nnRaw1.anomalies.unshift({ id: 'anom_nn_1', type: 'unattributed_drop', bucket: 'gemini', dropPct: 1, timestamp: new Date().toISOString() });
+      await nnMock.storage.put('family_state_v1', nnRaw1);
+
+      const nnResetNull = await api(nnMock.url, '/api/families/fam_nn/report', {
+        method: 'POST', token: nnTokA,
+        body: { snapshot: { gemini: { weeklyRemainingFraction: 1.0, weeklyResetTime: null } } },
+      });
+      assert.deepEqual(nnResetNull.data.rollovers, ['gemini']);
+      assert.equal(nnResetNull.data.poolState.gemini.cycleResetTime, null, 'Rollover with null resetTime must clear stale cycleResetTime');
+      assert.ok(nnResetNull.data.poolState.gemini.lastRolloverAt);
+      const nnStateAfterNull = await api(nnMock.url, '/api/families/fam_nn/state', { token: nnMasterTok });
+      for (const m of nnStateAfterNull.data.members) {
+        assert.equal(m.usage.gemini.attributedUsedPct, 0, `Expected ${m.displayName} Gemini reset to 0`);
+      }
+      assert.ok(nnStateAfterNull.data.anomalies.find((a) => a.id === 'anom_nn_1')?.resolvedAt, 'Rollover should resolve open bucket anomalies');
+
+      // First turn after reset (1.0 -> 0.98 + new resetTime) must NOT double-rollover and attributes 2%
+      const afterResetTurn = await api(nnMock.url, '/api/families/fam_nn/report', {
+        method: 'POST', token: nnTokB,
+        body: {
+          events: [{ turnId: 'nn-b-after', bucket: 'gemini', costUnits: 1000, inputTokens: 400, outputTokens: 100, timestamp: new Date().toISOString() }],
+          snapshot: { gemini: { weeklyRemainingFraction: 0.98, weeklyResetTime: rNewAfterReset } },
+        },
+      });
+      assert.deepEqual(afterResetTurn.data.rollovers, []);
+      assert.equal(afterResetTurn.data.memberState.usage.gemini.attributedUsedPct, 2);
+      assert.equal(afterResetTurn.data.poolState.gemini.cycleResetTime, rNewAfterReset);
+
+      // 3. Earlier reset_time shift (rNewAfterReset -> rEarlier) triggers bonus_reset across ALL members
+      const earlierRep = await api(nnMock.url, '/api/families/fam_nn/report', {
+        method: 'POST', token: nnMasterTok,
+        body: { snapshot: { gemini: { weeklyRemainingFraction: 0.98, weeklyResetTime: rEarlier } } },
+      });
+      assert.deepEqual(earlierRep.data.rollovers, ['gemini']);
+      assert.equal(earlierRep.data.rolloverDetails[0].reason, 'bonus_reset');
+      assert.equal(earlierRep.data.poolState.gemini.cycleResetTime, rEarlier);
+      assert.equal(earlierRep.data.members.find((m) => m.memberId === nnIdB).usage.gemini.attributedUsedPct, 0);
+
+      // 4. Slow-creep guard: 0.96 -> 0.965 (no reset), then 0.965 -> 0.98 (+2% from lowest 0.96 -> bonus_reset!)
+      await api(nnMock.url, '/api/families/fam_nn/report', {
+        method: 'POST', token: nnTokA,
+        body: {
+          events: [{ turnId: 'nn-a-drop', bucket: 'gemini', costUnits: 2000, inputTokens: 800, outputTokens: 100, timestamp: new Date().toISOString() }],
+          snapshot: { gemini: { weeklyRemainingFraction: 0.96, weeklyResetTime: rEarlier } },
+        },
+      });
+      const creep1 = await api(nnMock.url, '/api/families/fam_nn/report', {
+        method: 'POST', token: nnMasterTok,
+        body: { snapshot: { gemini: { weeklyRemainingFraction: 0.965, weeklyResetTime: rEarlier } } },
+      });
+      assert.deepEqual(creep1.data.rollovers, [], '0.5% jitter must not trigger rollover');
+      const creep2 = await api(nnMock.url, '/api/families/fam_nn/report', {
+        method: 'POST', token: nnMasterTok,
+        body: { snapshot: { gemini: { weeklyRemainingFraction: 0.98, weeklyResetTime: rEarlier } } },
+      });
+      assert.deepEqual(creep2.data.rollovers, ['gemini'], 'Cumulative +2% from cycle low must trigger bonus_reset');
+      assert.equal(creep2.data.members.find((m) => m.memberId === nnIdA).usage.gemini.attributedUsedPct, 0);
+
+      // 5. Desync self-heal: pool already 1.0 while members carry 15% -> syncing 1.0 resets everyone
+      const nnRaw2 = await nnMock.storage.get('family_state_v1');
+      nnRaw2.pool.gemini.remainingFraction = 1.0;
+      nnRaw2.pool.gemini.cycleLowestRemainingFraction = 1.0;
+      nnRaw2.members[nnIdA].buckets.gemini.attributedUsedPct = 15;
+      await nnMock.storage.put('family_state_v1', nnRaw2);
+      const healRep = await api(nnMock.url, '/api/families/fam_nn/report', {
+        method: 'POST', token: nnTokB,
+        body: { snapshot: { gemini: { weeklyRemainingFraction: 1.0, weeklyResetTime: rEarlier } } },
+      });
+      assert.deepEqual(healRep.data.rollovers, ['gemini']);
+      const healState = await api(nnMock.url, '/api/families/fam_nn/state', { token: nnMasterTok });
+      assert.equal(healState.data.members.find((m) => m.memberId === nnIdA).usage.gemini.attributedUsedPct, 0);
+
+      // 6. Pre-rollover outbox event arriving late is acknowledged without polluting new cycle
+      const stalePreRolloverEvt = {
+        turnId: 'nn-stale-pre-roll',
+        bucket: 'gemini',
+        inputTokens: 99999,
+        outputTokens: 9999,
+        costUnits: 999999,
+        timestamp: new Date(Date.now() - 60_000).toISOString(),
+      };
+      const lateEvtRep = await api(nnMock.url, '/api/families/fam_nn/report', {
+        method: 'POST', token: nnTokA,
+        body: { events: [stalePreRolloverEvt] },
+      });
+      assert.deepEqual(lateEvtRep.data.acceptedTurnIds, ['nn-stale-pre-roll']);
+      assert.equal(lateEvtRep.data.memberState.usage.gemini.tokens.input, 0);
+      assert.equal(lateEvtRep.data.memberState.usage.gemini.pendingCostUnits, 0);
+
+      // 7. Individual mode non-natural reset (0.50 -> 1.00, reset_time: null)
+      await api(nnMock.url, '/api/families/fam_nn/policy', {
+        method: 'PATCH', token: nnMasterTok, body: { mode: 'individual' },
+      });
+      await api(nnMock.url, '/api/families/fam_nn/report', {
+        method: 'POST', token: nnTokA,
+        body: {
+          events: [{ turnId: 'nn-ind-1', bucket: 'gemini', inputTokens: 1234, outputTokens: 100, costUnits: 500, timestamp: new Date().toISOString() }],
+          snapshot: { gemini: { weeklyRemainingFraction: 0.50, weeklyResetTime: rFar } },
+        },
+      });
+      const indReset = await api(nnMock.url, '/api/families/fam_nn/report', {
+        method: 'POST', token: nnTokA,
+        body: { snapshot: { gemini: { weeklyRemainingFraction: 1.0, weeklyResetTime: null } } },
+      });
+      assert.deepEqual(indReset.data.rollovers, ['gemini']);
+      assert.equal(indReset.data.memberState.usage.gemini.attributedUsedPct, 0);
+      assert.equal(indReset.data.memberState.usage.gemini.tokens.input, 0);
+      await api(nnMock.url, '/api/families/fam_nn/policy', {
+        method: 'PATCH', token: nnMasterTok, body: { mode: 'shared_pool' },
+      });
+
+      // 8. Member & Master QuotaManager.syncNow() E2E: Member triggers non-natural reset, unblocks hook, Master syncs latest
+      const nnRaw3 = await nnMock.storage.get('family_state_v1');
+      nnRaw3.pool.gemini.remainingFraction = 0.70;
+      nnRaw3.pool.gemini.cycleLowestRemainingFraction = 0.70;
+      nnRaw3.pool.gemini.cycleResetTime = rFar;
+      nnRaw3.members[nnIdA].buckets.gemini.attributedUsedPct = 25; // over 20% cap -> blocked!
+      nnRaw3.members[nnMasterId].buckets.gemini.attributedUsedPct = 5;
+      await nnMock.storage.put('family_state_v1', nnRaw3);
+
+      const nnMemDir = path.join(tmpRoot, 'nn-mem-dir');
+      const nnMasterDir = path.join(tmpRoot, 'nn-master-dir');
+      fs.mkdirSync(nnMemDir, { recursive: true });
+      fs.mkdirSync(nnMasterDir, { recursive: true });
+      fs.writeFileSync(path.join(nnMemDir, 'config.json'), JSON.stringify({
+        role: 'member', workerUrl: nnMock.url, familyId: 'fam_nn', memberId: nnIdA, displayName: '成员A', token: nnTokA,
+      }));
+      fs.writeFileSync(path.join(nnMemDir, 'state.json'), JSON.stringify({
+        localOfflinePending: { gemini: { costUnits: 50000, tokens: 1000 }, thirdParty: { costUnits: 0, tokens: 0 } },
+        debouncedNotices: { 'reset_notice:c1:gemini:old': new Date().toISOString() },
+      }));
+      fs.writeFileSync(path.join(nnMasterDir, 'config.json'), JSON.stringify({
+        role: 'master', workerUrl: nnMock.url, familyId: 'fam_nn', memberId: nnMasterId, displayName: '母号', token: nnMasterTok,
+      }));
+
+      const memMgr = new QuotaManager(nnMemDir, {
+        collectUsageFn: async () => ({
+          capturedAt: new Date().toISOString(),
+          gemini: { weeklyRemainingFraction: 1.0, weeklyResetTime: rNewAfterReset },
+          thirdParty: { weeklyRemainingFraction: 1.0, weeklyResetTime: rFar },
+        }),
+      });
+      const memSync = await memMgr.syncNow({ collectUsage: true });
+      assert.equal(memSync.lastSyncResult.ok, true);
+      assert.deepEqual(memSync.lastSyncResult.rollovers, ['gemini']);
+      assert.equal(memSync.syncMeta.localOfflinePending.gemini.costUnits, 0);
+      assert.equal(memSync.memberState.usage.gemini.attributedUsedPct, 0);
+      assert.equal(memSync.decision.allowed, true);
+      const memHookAfter = await runHook('PreInvocation', { conversationId: 'conv-nn', invocationNum: 0, modelName: 'gemini-4-neon' }, nnMemDir);
+      assert.deepEqual(memHookAfter.parsed, {}, 'Hook should immediately allow Member A after syncNow reset');
+
+      const masterMgrNn = new QuotaManager(nnMasterDir, {
+        collectUsageFn: async () => ({
+          capturedAt: new Date().toISOString(),
+          gemini: { weeklyRemainingFraction: 0.99, weeklyResetTime: rNewAfterReset },
+          thirdParty: { weeklyRemainingFraction: 1.0, weeklyResetTime: rFar },
+        }),
+      });
+      const masterSync = await masterMgrNn.syncNow({ collectUsage: true });
+      assert.equal(masterSync.lastSyncResult.ok, true);
+      assert.equal(masterSync.poolState.gemini.remainingPct, 99);
+      assert.equal(masterSync.members.find((m) => m.memberId === nnIdA).usage.gemini.attributedUsedPct, 0);
+      assert.equal(masterSync.members.find((m) => m.memberId === nnMasterId).usage.gemini.attributedUsedPct, 0);
+    } finally {
+      await nnMock.close();
+    }
+    logPass('7h. Non-natural reset & Member/Master syncNow E2E: proto3 zero, null resetTime, earlier shift, slow-creep, desync heal, late outbox, individual mode');
+
+    // 7i. Remove invalid member invite tokens E2E (v1.3.4)
+    const invCleanMock = await startMockWorkerServer();
+    try {
+      const icInit = await api(invCleanMock.url, '/api/families/init', {
+        method: 'POST', body: { familyId: 'fam_inv_clean', displayName: '母号' },
+      });
+      const icMasterTok = icInit.data.masterToken;
+      const icMasterId = icInit.data.masterMemberId;
+
+      const mkInv = async (label, extra = {}) => {
+        const res = await api(invCleanMock.url, '/api/families/fam_inv_clean/invites', {
+          method: 'POST', token: icMasterTok,
+          body: { label, geminiWeeklyLimitPct: 30, thirdPartyWeeklyLimitPct: 20, maxUses: 1, ...extra },
+        });
+        assert.equal(res.status, 201);
+        return res.data.invite.code;
+      };
+      const codeActive = await mkInv('有效邀请');
+      const codeRevoked = await mkInv('已吊销');
+      const codeExhausted = await mkInv('已用尽');
+      const codeExpired = await mkInv('已过期');
+
+      // Join using codeExhausted to get a member token and exhaust it
+      const icJoin = await api(invCleanMock.url, '/api/families/fam_inv_clean/join', {
+        method: 'POST', body: { inviteCode: codeExhausted, displayName: '成员IC' },
+      });
+      assert.equal(icJoin.status, 201);
+      const icMemTok = icJoin.data.memberToken;
+
+      // Revoke codeRevoked
+      await api(invCleanMock.url, `/api/families/fam_inv_clean/invites/${codeRevoked}`, {
+        method: 'DELETE', token: icMasterTok,
+      });
+      // Force codeExpired to be expired
+      const icRaw = await invCleanMock.storage.get('family_state_v1');
+      icRaw.invites[codeExpired].expiresAt = new Date(Date.now() - 3600_000).toISOString();
+      await invCleanMock.storage.put('family_state_v1', icRaw);
+
+      // Non-master rejected (403 MASTER_ONLY)
+      const memClear = await api(invCleanMock.url, '/api/families/fam_inv_clean/invites', {
+        method: 'DELETE', token: icMemTok,
+      });
+      assert.equal(memClear.status, 403);
+      assert.equal(memClear.data.code, 'MASTER_ONLY');
+      const memPurge = await api(invCleanMock.url, `/api/families/fam_inv_clean/invites/${codeRevoked}?purge=1`, {
+        method: 'DELETE', token: icMemTok,
+      });
+      assert.equal(memPurge.status, 403);
+      assert.equal(memPurge.data.code, 'MASTER_ONLY');
+
+      // Active invite cannot be purged directly without revoking first
+      const purgeActive = await api(invCleanMock.url, `/api/families/fam_inv_clean/invites/${codeActive}?purge=1`, {
+        method: 'DELETE', token: icMasterTok,
+      });
+      assert.equal(purgeActive.status, 400);
+      assert.equal(purgeActive.data.code, 'INVITE_STILL_ACTIVE');
+
+      const icDir = path.join(tmpRoot, 'ic-master-dir');
+      fs.mkdirSync(icDir, { recursive: true });
+      fs.writeFileSync(path.join(icDir, 'config.json'), JSON.stringify({
+        role: 'master', workerUrl: invCleanMock.url, familyId: 'fam_inv_clean', memberId: icMasterId, displayName: '母号', token: icMasterTok,
+      }));
+      const icMgr = new QuotaManager(icDir);
+
+      // Single removal of revoked invite
+      const remOne = await icMgr.removeInvite(codeRevoked);
+      assert.equal(remOne.removed, codeRevoked);
+      assert.ok(!remOne.status.invites.some((i) => i.code === codeRevoked));
+      assert.equal(remOne.status.invites.length, 3);
+      assert.ok(remOne.status.events.some((e) => e.type === 'invite_removed'));
+
+      // Batch cleanup removes exhausted + expired, preserves active
+      const cleanRes = await icMgr.clearInactiveInvites();
+      assert.equal(cleanRes.removedCount, 2);
+      assert.deepEqual(new Set(cleanRes.removedCodes), new Set([codeExhausted, codeExpired]));
+      assert.equal(cleanRes.status.invites.length, 1);
+      assert.equal(cleanRes.status.invites[0].code, codeActive);
+      assert.ok(cleanRes.status.events.some((e) => e.type === 'invites_cleaned'));
+
+      // Idempotent repeat cleanup
+      const cleanAgain = await icMgr.clearInactiveInvites();
+      assert.equal(cleanAgain.removedCount, 0);
+      assert.equal(cleanAgain.status.invites.length, 1);
+      assert.equal(cleanAgain.status.invites[0].code, codeActive);
+    } finally {
+      await invCleanMock.close();
+    }
+    logPass('7i. Invalid member invite token cleanup E2E: RBAC, active guard, single remove, batch clear, idempotency');
+
+    // 7j. Manual reset removal, cloud auto-calibration, reset-card reset & proactive startup sync E2E (v1.3.4)
+    const calMock = await startMockWorkerServer();
+    try {
+      const cReset1 = new Date(Date.now() + 5 * 86400_000).toISOString();
+      const cResetShift15m = new Date(Date.parse(cReset1) + 15 * 60_000).toISOString();
+      const calInit = await api(calMock.url, '/api/families/init', {
+        method: 'POST',
+        body: {
+          familyId: 'fam_cal',
+          displayName: '母号',
+          snapshot: {
+            gemini: { weeklyRemainingFraction: 1.0, weeklyResetTime: cReset1 },
+            thirdParty: { weeklyRemainingFraction: 1.0, weeklyResetTime: cReset1 },
+          },
+        },
+      });
+      const calMasterTok = calInit.data.masterToken;
+      const calMasterId = calInit.data.masterMemberId;
+      const calInv = await api(calMock.url, '/api/families/fam_cal/invites', {
+        method: 'POST', token: calMasterTok,
+        body: { geminiWeeklyLimitPct: 20, thirdPartyWeeklyLimitPct: 50, maxUses: 2 },
+      });
+      const calJoinA = await api(calMock.url, '/api/families/fam_cal/join', {
+        method: 'POST', body: { inviteCode: calInv.data.invite.code, displayName: '成员CalA' },
+      });
+      const calTokA = calJoinA.data.memberToken;
+      const calIdA = calJoinA.data.memberId;
+
+      // 1. Manual resetUsage API rejected without mutating member usage
+      const cRaw1 = await calMock.storage.get('family_state_v1');
+      cRaw1.pool.gemini.remainingFraction = 0.80;
+      cRaw1.pool.gemini.cycleStartRemainingFraction = 1.0;
+      cRaw1.pool.gemini.cycleLowestRemainingFraction = 0.80;
+      cRaw1.members[calIdA].buckets.gemini.attributedUsedPct = 12;
+      cRaw1.pool.gemini.unattributedUsedPct = 0; // 8% shortfall vs actual 20% used
+      await calMock.storage.put('family_state_v1', cRaw1);
+
+      const rmRes = await api(calMock.url, `/api/families/fam_cal/members/${calIdA}`, {
+        method: 'PATCH', token: calMasterTok, body: { resetUsage: true },
+      });
+      assert.equal(rmRes.status, 400);
+      assert.equal(rmRes.data.code, 'MANUAL_RESET_REMOVED');
+
+      // 2. Cloud auto-calibration reconciles 8% missing shortfall on 0%-drop actual quota snapshot
+      const calSnap = await api(calMock.url, '/api/families/fam_cal/report', {
+        method: 'POST', token: calMasterTok,
+        body: { snapshot: { gemini: { weeklyRemainingFraction: 0.80, weeklyResetTime: cReset1 } } },
+      });
+      assert.equal(calSnap.data.poolState.gemini.unattributedUsedPct, 8, 'Auto-calibration must fill 8% shortfall');
+      assert.equal(calSnap.data.poolState.gemini.lastCalibrationDeltaPct, 8);
+      assert.equal(calSnap.data.members.find((m) => m.memberId === calIdA).usage.gemini.attributedUsedPct, 12);
+
+      // Partial bonus refill (0.70 -> 0.80) resets cycleStartRemainingPct to 80 and avoids false 20% drift
+      const cRaw2 = await calMock.storage.get('family_state_v1');
+      cRaw2.pool.gemini.remainingFraction = 0.70;
+      cRaw2.pool.gemini.cycleLowestRemainingFraction = 0.70;
+      cRaw2.members[calIdA].buckets.gemini.attributedUsedPct = 10;
+      await calMock.storage.put('family_state_v1', cRaw2);
+      const partialRefill = await api(calMock.url, '/api/families/fam_cal/report', {
+        method: 'POST', token: calMasterTok,
+        body: { snapshot: { gemini: { weeklyRemainingFraction: 0.80, weeklyResetTime: cReset1 } } },
+      });
+      assert.deepEqual(partialRefill.data.rollovers, ['gemini']);
+      assert.equal(partialRefill.data.poolState.gemini.cycleStartRemainingPct, 80);
+      const postRefillCheck = await api(calMock.url, '/api/families/fam_cal/report', {
+        method: 'POST', token: calMasterTok,
+        body: { snapshot: { gemini: { weeklyRemainingFraction: 0.80, weeklyResetTime: cReset1 } } },
+      });
+      assert.equal(postRefillCheck.data.poolState.gemini.unattributedUsedPct, 0, 'Partial refill baseline must prevent false drift');
+
+      // 3a. Reset-card manual reset from exhausted pool (0.00 -> 1.00, reset_time: null)
+      const cRaw3 = await calMock.storage.get('family_state_v1');
+      cRaw3.pool.gemini.remainingFraction = 0;
+      cRaw3.pool.gemini.cycleStartRemainingFraction = 1;
+      cRaw3.pool.gemini.cycleLowestRemainingFraction = 0;
+      cRaw3.pool.gemini.cycleResetTime = cReset1;
+      cRaw3.members[calIdA].buckets.gemini.attributedUsedPct = 30;
+      cRaw3.members[calMasterId].buckets.gemini.attributedUsedPct = 70;
+      await calMock.storage.put('family_state_v1', cRaw3);
+      const cardResetFull = await api(calMock.url, '/api/families/fam_cal/report', {
+        method: 'POST', token: calTokA,
+        body: { snapshot: { gemini: { weeklyRemainingFraction: 1.0, weeklyResetTime: null } } },
+      });
+      assert.deepEqual(cardResetFull.data.rollovers, ['gemini']);
+      const afterCardFull = await api(calMock.url, '/api/families/fam_cal/state', { token: calMasterTok });
+      for (const m of afterCardFull.data.members) {
+        assert.equal(m.usage.gemini.attributedUsedPct, 0);
+      }
+      assert.ok(afterCardFull.data.events.some((e) => e.type === 'bonus_reset' && e.message.includes('重置卡')));
+
+      // 3b. Reset-card redeemed 15 min into cycle (reset_time shifted +15m, remaining slightly lower 0.95 -> 0.94)
+      const cRaw4 = await calMock.storage.get('family_state_v1');
+      cRaw4.pool.gemini.remainingFraction = 0.95;
+      cRaw4.pool.gemini.cycleStartRemainingFraction = 1;
+      cRaw4.pool.gemini.cycleLowestRemainingFraction = 0.95;
+      cRaw4.pool.gemini.cycleResetTime = cReset1;
+      cRaw4.members[calIdA].buckets.gemini.attributedUsedPct = 5;
+      await calMock.storage.put('family_state_v1', cRaw4);
+      const cardShift15 = await api(calMock.url, '/api/families/fam_cal/report', {
+        method: 'POST', token: calMasterTok,
+        body: { snapshot: { gemini: { weeklyRemainingFraction: 0.94, weeklyResetTime: cResetShift15m } } },
+      });
+      assert.deepEqual(cardShift15.data.rollovers, ['gemini'], '15-min reset_time shift must trigger reset-card rollover');
+      assert.equal(cardShift15.data.members.find((m) => m.memberId === calIdA).usage.gemini.attributedUsedPct, 0);
+
+      // 4a. SessionStart hook proactively syncs cloud state when member opens AGY
+      const ssMemDir = path.join(tmpRoot, 'ss-mem-dir');
+      fs.mkdirSync(ssMemDir, { recursive: true });
+      fs.writeFileSync(path.join(ssMemDir, 'config.json'), JSON.stringify({
+        role: 'member', workerUrl: calMock.url, familyId: 'fam_cal', memberId: calIdA, displayName: '成员CalA', token: calTokA,
+      }));
+      fs.writeFileSync(path.join(ssMemDir, 'state.json'), JSON.stringify({
+        lastSuccessfulSyncAt: new Date(Date.now() - 3600_000).toISOString(),
+        cachedMemberState: {
+          memberId: calIdA, displayName: '成员CalA', role: 'member', paused: false,
+          limits: { gemini: 20, thirdParty: 50 },
+          usage: { gemini: { usedPct: 30, personalUsedPct: 30, attributedUsedPct: 30 } },
+        },
+        cachedDecision: { allowed: false, code: 'MEMBER_LIMIT_EXCEEDED', reason: 'stale block' },
+        localOfflinePending: { gemini: { costUnits: 9000, tokens: 500 }, thirdParty: { costUnits: 0, tokens: 0 } },
+      }));
+      // Pre-seed refresh.lock so SessionStart debounces spawning real `agy usage --json` against mock Worker
+      fs.writeFileSync(path.join(ssMemDir, 'refresh.lock'), String(Date.now()), 'utf8');
+      const oldLastSeen = new Date(Date.now() - 3600_000).toISOString();
+      const cRaw5 = await calMock.storage.get('family_state_v1');
+      cRaw5.members[calIdA].lastSeenAt = oldLastSeen;
+      await calMock.storage.put('family_state_v1', cRaw5);
+
+      await runHook('SessionStart', { conversationId: 'conv-ss-start' }, ssMemDir);
+      const ssUpdated = JSON.parse(fs.readFileSync(path.join(ssMemDir, 'state.json'), 'utf8'));
+      assert.equal(ssUpdated.cachedMemberState.usage.gemini.attributedUsedPct, 0, 'SessionStart must sync fresh cloud usage');
+      assert.equal(ssUpdated.cachedDecision.allowed, true, 'SessionStart must refresh cachedDecision to allowed');
+      assert.equal(ssUpdated.localOfflinePending.gemini.costUnits, 0, 'SessionStart must clear stale local pending when outbox empty');
+      const workerAfterSs = await calMock.storage.get('family_state_v1');
+      assert.ok(Date.parse(workerAfterSs.members[calIdA].lastSeenAt) > Date.parse(oldLastSeen), 'SessionStart must update member lastSeenAt');
+
+      // 4b. QuotaManager.startBackgroundPoller proactively syncs shortly after startup
+      const pollerDir = path.join(tmpRoot, 'poller-mem-dir');
+      fs.mkdirSync(pollerDir, { recursive: true });
+      fs.writeFileSync(path.join(pollerDir, 'config.json'), JSON.stringify({
+        role: 'member', workerUrl: calMock.url, familyId: 'fam_cal', memberId: calIdA, displayName: '成员CalA', token: calTokA,
+      }));
+      const pollerMgr = new QuotaManager(pollerDir, {
+        collectUsageFn: async () => ({
+          capturedAt: new Date().toISOString(),
+          gemini: { weeklyRemainingFraction: 0.90, weeklyResetTime: cResetShift15m },
+          thirdParty: { weeklyRemainingFraction: 1.0, weeklyResetTime: cReset1 },
+        }),
+      });
+      pollerMgr.startBackgroundPoller(180_000, { syncOnStartup: true, startupDelayMs: 40 });
+      await new Promise((r) => setTimeout(r, 350));
+      pollerMgr.stopBackgroundPoller();
+      const pollerStatus = pollerMgr.getLocalStatus();
+      assert.ok(pollerStatus.syncMeta.lastSuccessfulSyncAt, 'Startup poller must sync immediately after startup');
+      assert.equal(pollerStatus.poolState.gemini.remainingPct, 90, 'Startup poller must calibrate latest pool snapshot');
+    } finally {
+      await calMock.close();
+    }
+    logPass('7j. Manual reset removal, cloud auto-calibration, reset-card reset & proactive startup sync E2E');
 
     // 8. Syntax check Cloudflare Worker entrypoint via node --check
     for (const rel of ['cloudflare-worker/src/attribution.js', 'cloudflare-worker/src/core.js', 'cloudflare-worker/src/familyDO.js', 'cloudflare-worker/src/index.js']) {
