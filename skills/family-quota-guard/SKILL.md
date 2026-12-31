@@ -21,6 +21,7 @@ description: 管理 Google 家庭组周额度同步、母号阈值限额、额�
 - `quota_manage_member`：母号调整成员 Gemini / Claude(3P) 周额度阈值（`0` = 禁止使用，`null` = 不限）、暂停/恢复或移除成员（成员用量已改为云端自动异步校准，官方/自然/重置卡重置时自动全员重置；打开 AGY 成员上线后会主动同步一次云端状态）。
 - `quota_update_policy`：母号切换 `shared_pool` / `individual` 模式、修改离线宽限策略以及 `resetReleasePolicy`（重置前消息提醒与共享自由额度池规则）和 `updatePolicy`（强制更新版本）。
 - `quota_arbitrate_unattributed`：母号手动仲裁未归因额度，将指定额度桶的未归因消耗平摊给家庭组成员（支持部分平摊、排除母号、指定成员列表与审计备注）。
+- `quota_undo_rollover`：母号撤销同周期误触发的非自然重置（bonus_reset），合并成员归档并按真实余量校准。
 - `quota_contribute_quota`：成员或母号在共享池模式下将当前剩余周额度贡献至「共享自由额度池」或定向赠予给指定家庭成员（仅本周期有效，精确到 `0.01%`）。
 - `quota_push_update`：母号推送目标版本并开启「强制更新后使用」（低版本成员含 v1.3.1 旧版将被拦截直至完成一键热更新）。
 - `quota_get_audit`：母号查看异常告警（无归因消耗）、审计事件与历史周周期归档。

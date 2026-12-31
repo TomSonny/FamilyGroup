@@ -192,6 +192,8 @@ export class QuotaManager {
     this.collectUsageFn = collectUsageFn;
     this.pollTimer = null;
     this.startupTimer = null;
+    this._verifyTimer = null;
+    this._fastVerifyCount = 0;
     this.pollBusy = false;
     this._syncInFlight = null;
     this._pullInFlight = null;
@@ -518,7 +520,7 @@ export class QuotaManager {
       }
     }
 
-    return {
+    const outStatus = {
       ...this.getLocalStatus(),
       lastSyncResult: {
         ok: !syncError,
@@ -531,6 +533,8 @@ export class QuotaManager {
         syncedAt: new Date().toISOString(),
       },
     };
+    this._scheduleFastCalibration(outStatus);
+    return outStatus;
   }
 
   async setupMaster({
@@ -760,6 +764,23 @@ export class QuotaManager {
     };
   }
 
+  async undoLastRollover({ bucket, rescaleToActual = true } = {}) {
+    const config = loadConfig(this.dataDir);
+    this._requireMaster(config);
+    const client = createSyncClient(config);
+    const res = await client.undoRollover({
+      bucket,
+      rescaleToActual: Boolean(rescaleToActual),
+    });
+    const state = loadState(this.dataDir);
+    applyServerStateSnapshot(state, res.state);
+    saveState(this.dataDir, state);
+    return {
+      undo: res.undo,
+      status: this.getLocalStatus(),
+    };
+  }
+
   async contributeQuota({ bucket, targetType, targetMemberId, amountPct, note } = {}) {
     const config = loadConfig(this.dataDir);
     if (config.role === 'unconfigured' || !config.workerUrl || !config.token) {
@@ -962,10 +983,89 @@ export class QuotaManager {
     if (triggerAsyncCalibration && !authFailed) {
       triggerBackgroundRefresh(this.dataDir, { minIntervalMs: 15_000 });
     }
-    return this.getLocalStatus();
+    const status = this.getLocalStatus();
+    if (!authFailed) {
+      this._scheduleFastCalibration(status);
+    }
+    return status;
   }
 
-  startBackgroundPoller(intervalMs = 180_000, { syncOnStartup = true, startupDelayMs = 1200 } = {}) {
+  _scheduleFastCalibration(status) {
+    if (this._verifyTimer) {
+      clearTimeout(this._verifyTimer);
+      this._verifyTimer = null;
+    }
+    if (!this.pollTimer || !status?.configured) {
+      return;
+    }
+    const pool = status.poolState || {};
+    const buckets = ['gemini', 'thirdParty'];
+    const needsVerify = buckets.some((b) => Boolean(pool[b]?.needsVerificationSync));
+    const awaitingPostReset = buckets.some((b) => {
+      const p = pool[b];
+      if (!p) return false;
+      if (p.freePool?.awaitingPostResetRollover) return true;
+      const msUntil = p.freePool?.msUntilReset;
+      const resetMs = p.cycleResetTime ? Date.parse(p.cycleResetTime) : NaN;
+      const lastSnapMs = p.lastSnapshotAt ? Date.parse(p.lastSnapshotAt) : NaN;
+      return (
+        typeof msUntil === 'number' &&
+        msUntil <= 0 &&
+        msUntil >= -120_000 &&
+        Number.isFinite(resetMs) &&
+        (!Number.isFinite(lastSnapMs) || lastSnapMs < resetMs)
+      );
+    });
+
+    let delayMs = null;
+    if (needsVerify) {
+      if (this._fastVerifyCount < 3) {
+        this._fastVerifyCount += 1;
+        delayMs = 15_000;
+      }
+    } else if (awaitingPostReset) {
+      if (this._fastVerifyCount < 3) {
+        this._fastVerifyCount += 1;
+        delayMs = 20_000;
+      }
+    } else {
+      this._fastVerifyCount = 0;
+      let soonestMs = null;
+      for (const b of buckets) {
+        const msUntil = pool[b]?.freePool?.msUntilReset;
+        if (typeof msUntil === 'number' && msUntil > 0 && msUntil <= 180_000) {
+          if (soonestMs === null || msUntil < soonestMs) {
+            soonestMs = msUntil;
+          }
+        }
+      }
+      if (soonestMs !== null) {
+        delayMs = Math.min(soonestMs + 10_000, 190_000);
+      }
+    }
+
+    if (delayMs === null) return;
+    this._verifyTimer = setTimeout(async () => {
+      this._verifyTimer = null;
+      if (this.pollBusy || !this.pollTimer) return;
+      this.pollBusy = true;
+      try {
+        const config = loadConfig(this.dataDir);
+        if (config.role !== 'unconfigured' && config.workerUrl && config.token) {
+          await this.syncNow({ collectUsage: true });
+        }
+      } catch {
+        // swallow background fast-verify errors
+      } finally {
+        this.pollBusy = false;
+      }
+    }, delayMs);
+    if (typeof this._verifyTimer.unref === 'function') {
+      this._verifyTimer.unref();
+    }
+  }
+
+  startBackgroundPoller(intervalMs = 60_000, { syncOnStartup = true, startupDelayMs = 1200 } = {}) {
     if (syncOnStartup && !this.startupTimer) {
       this.startupTimer = setTimeout(async () => {
         this.startupTimer = null;
@@ -1021,6 +1121,10 @@ export class QuotaManager {
     if (this.startupTimer) {
       clearTimeout(this.startupTimer);
       this.startupTimer = null;
+    }
+    if (this._verifyTimer) {
+      clearTimeout(this._verifyTimer);
+      this._verifyTimer = null;
     }
     if (this.pollTimer) {
       clearInterval(this.pollTimer);

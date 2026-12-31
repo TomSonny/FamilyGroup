@@ -203,6 +203,9 @@ export function createEmptyPoolBucket() {
     cycleResetTime: null,
     lastSnapshotAt: null,
     lastSnapshotBy: null,
+    lastSnapshotCapturedAt: null,
+    lastRawRemainingFraction: null,
+    pendingUpward: null,
     pctPerCostUnit: 1e-7, // Conservative prior: 10M cost units ~ 1%
     calibratedSamples: 0,
     unattributedUsedPct: 0,
@@ -426,7 +429,7 @@ export function classifyCycleRollover(
   poolBucket,
   newRemainingFraction,
   newResetTime,
-  { nowMs = Date.now(), totalRecordedUsedPct = 0, hasCycleTransfers = false } = {}
+  { nowMs = Date.now(), totalRecordedUsedPct = 0, hasCycleTransfers = false, isConfirmedUpward = false } = {}
 ) {
   if (typeof newRemainingFraction !== 'number' || !Number.isFinite(newRemainingFraction)) {
     return null;
@@ -468,7 +471,7 @@ export function classifyCycleRollover(
 
   // 3. Upward remaining-fraction jump against lowest recorded fraction in current cycle
   if (gain !== null) {
-    if (gain >= 0.02) {
+    if (gain >= 0.10) {
       return 'bonus_reset';
     }
     if (newRemainingFraction >= 0.995 && lowRef <= 0.992) {
@@ -477,7 +480,7 @@ export function classifyCycleRollover(
     if (newRemainingFraction >= 0.999 && lowRef <= 0.997) {
       return 'bonus_reset';
     }
-    if (gain >= 0.008 && totalRecordedUsedPct > clampPct((1 - newRemainingFraction) * 100) + 1.0) {
+    if (isConfirmedUpward && gain >= 0.02) {
       return 'bonus_reset';
     }
   }
@@ -497,7 +500,47 @@ export function detectCycleRollover(poolBucket, newRemainingFraction, newResetTi
   return Boolean(classifyCycleRollover(poolBucket, newRemainingFraction, newResetTime, opts));
 }
 
-export function rolloverBucketCycle(state, bucket, { newRemainingFraction, newResetTime, nowIso, reportedBy, reason = 'scheduled_reset' }) {
+function scaleMembersToTarget(state, bucket, targetPct) {
+  const entries = Object.values(state.members || {})
+    .map((m) => {
+      const mb = m?.buckets?.[bucket];
+      const used = Number(mb?.attributedUsedPct || 0);
+      return mb && used > 0 ? { m, mb, used } : null;
+    })
+    .filter(Boolean);
+  const sum = entries.reduce((acc, item) => acc + item.used, 0);
+  if (entries.length === 0 || sum <= 0) return;
+
+  const clampedTarget = clampPct(targetPct);
+  const factor = clampedTarget / sum;
+  let allocated = 0;
+  let largest = entries[0];
+  for (const item of entries) {
+    if (item.used > largest.used) largest = item;
+    const nextUsed = clampPct(item.used * factor);
+    item.mb.attributedUsedPct = nextUsed;
+    if (item.mb.freePoolUsedPct > 0) {
+      item.mb.freePoolUsedPct = Math.min(nextUsed, clampPct(item.mb.freePoolUsedPct * factor));
+    }
+    if (item.mb.arbitratedUsedPct > 0) {
+      item.mb.arbitratedUsedPct = Math.min(nextUsed, clampPct(item.mb.arbitratedUsedPct * factor));
+    }
+    allocated = roundPct(allocated + nextUsed);
+  }
+  const diff = roundPct(clampedTarget - allocated);
+  if (diff !== 0 && largest) {
+    const adjusted = clampPct(largest.mb.attributedUsedPct + diff);
+    largest.mb.attributedUsedPct = adjusted;
+    if (largest.mb.freePoolUsedPct > adjusted) largest.mb.freePoolUsedPct = adjusted;
+    if (largest.mb.arbitratedUsedPct > adjusted) largest.mb.arbitratedUsedPct = adjusted;
+  }
+}
+
+export function rolloverBucketCycle(
+  state,
+  bucket,
+  { newRemainingFraction, newResetTime, nowIso, reportedBy, reason = 'scheduled_reset', postResetEvents = null }
+) {
   const poolBucket = state.pool[bucket];
   const prevCycleResetTime = poolBucket.cycleResetTime || null;
   const prevPct = typeof poolBucket.remainingFraction === 'number' && Number.isFinite(poolBucket.remainingFraction)
@@ -522,6 +565,7 @@ export function rolloverBucketCycle(state, bucket, { newRemainingFraction, newRe
   });
 
   const cycleSummary = {
+    id: `hist_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
     bucket,
     reason,
     endedAt: nowIso,
@@ -547,9 +591,29 @@ export function rolloverBucketCycle(state, bucket, { newRemainingFraction, newRe
     };
   }
 
+  // Re-apply post-reset turn events ONLY for natural scheduled resets so new-cycle usage is not lost.
+  if (reason === 'scheduled_reset' && Array.isArray(postResetEvents) && postResetEvents.length > 0) {
+    for (const evt of postResetEvents) {
+      const m = evt?.memberId ? state.members?.[evt.memberId] : null;
+      if (!m) continue;
+      if (!m.buckets[bucket]) m.buckets[bucket] = createEmptyBucketStats();
+      const mb = m.buckets[bucket];
+      mb.tokens.input += Math.max(0, Number(evt.inputTokens) || 0);
+      mb.tokens.cacheRead += Math.max(0, Number(evt.cacheReadTokens) || 0);
+      mb.tokens.output += Math.max(0, Number(evt.outputTokens) || 0);
+      const costUnits = Math.max(0, Number(evt.costUnits) || 0);
+      mb.tokens.totalCostUnits += costUnits;
+      mb.tokens.turns += 1;
+      mb.pendingCostUnits = (mb.pendingCostUnits || 0) + costUnits;
+      mb.lastReportedAt = nowIso;
+    }
+  }
+
   poolBucket.remainingFraction = newRemainingFraction;
-  poolBucket.cycleStartRemainingFraction = newRemainingFraction;
+  poolBucket.cycleStartRemainingFraction = 1;
   poolBucket.cycleLowestRemainingFraction = newRemainingFraction;
+  poolBucket.lastRawRemainingFraction = newRemainingFraction;
+  poolBucket.pendingUpward = null;
   poolBucket.cycleResetTime = newResetTime || null;
   poolBucket.lastRolloverAt = nowIso;
   poolBucket.lastRolloverReason = reason;
@@ -564,6 +628,12 @@ export function rolloverBucketCycle(state, bucket, { newRemainingFraction, newRe
   poolBucket.contributedFreePoolUsedPct = 0;
   poolBucket.lastSnapshotAt = nowIso;
   poolBucket.lastSnapshotBy = reportedBy || null;
+
+  // Anchor calibration to 100% immediately so any already-consumed usage in the new cycle is accounted for.
+  calibrateSharedPoolDelta(state, poolBucket, bucket, newRemainingFraction, nowIso, {
+    allowPendingAttribution: true,
+    allowMemberScaleDown: false,
+  });
 
   if (Array.isArray(state.anomalies)) {
     for (const a of state.anomalies) {
@@ -614,29 +684,28 @@ export function rolloverBucketCycle(state, bucket, { newRemainingFraction, newRe
 /**
  * Reconcile an authoritative snapshot (`agy usage --json`) for one bucket against family state.
  * Handles:
- * 1. Independent bucket cycle rollover.
- * 2. Shared pool drop attribution (100% single active member, proportional split for concurrent active members).
- * 3. EMA calibration of pctPerCostUnit.
- * 4. Unattributed pool drop anomaly alerting.
+ * 1. Independent bucket cycle rollover (anchored strictly to 100%).
+ * 2. Monotonic low-watermark protection against upward jitter.
+ * 3. Shared pool drop attribution (100% single active member, proportional split for concurrent active members).
+ * 4. EMA calibration of pctPerCostUnit.
+ * 5. Unattributed pool drop anomaly alerting.
  */
 function calibrateSharedPoolDelta(
   state,
   poolBucket,
   bucket,
-  clampedNewRem,
+  effectiveRem,
   nowIso,
-  { allowPendingAttribution = false } = {}
+  { allowPendingAttribution = false, allowMemberScaleDown = true, scaleDownThreshold = 0.2 } = {}
 ) {
-  const startRem =
-    typeof poolBucket.cycleStartRemainingFraction === 'number' && Number.isFinite(poolBucket.cycleStartRemainingFraction)
-      ? poolBucket.cycleStartRemainingFraction
-      : 1;
-  const actualCycleUsedPct = clampPct((startRem - clampedNewRem) * 100);
+  poolBucket.cycleStartRemainingFraction = 1;
+  const actualCycleUsedPct = clampPct((1 - effectiveRem) * 100);
   const membersSum = Object.values(state.members || {}).reduce(
     (sum, m) => sum + Number(m?.buckets?.[bucket]?.attributedUsedPct || 0),
     0
   );
-  const recordedTotal = roundPct(membersSum + Number(poolBucket.unattributedUsedPct || 0));
+  const unattrBefore = Number(poolBucket.unattributedUsedPct || 0);
+  const recordedTotal = roundPct(membersSum + unattrBefore);
   const drift = roundPct(actualCycleUsedPct - recordedTotal);
 
   if (drift >= 0.05) {
@@ -649,33 +718,55 @@ function calibrateSharedPoolDelta(
         0
       );
       if (activeMembers.length > 0 && totalPendingCost > 0) {
+        let allocated = 0;
+        let largestMember = activeMembers[0];
         for (const m of activeMembers) {
+          if ((m.buckets[bucket].pendingCostUnits || 0) > (largestMember.buckets[bucket].pendingCostUnits || 0)) {
+            largestMember = m;
+          }
           const mBucket = m.buckets[bucket];
           const share = mBucket.pendingCostUnits / totalPendingCost;
           const alloc = roundPct(drift * share);
           mBucket.attributedUsedPct = clampPct((mBucket.attributedUsedPct || 0) + alloc);
+          allocated = roundPct(allocated + alloc);
           mBucket.pendingCostUnits = 0;
         }
+        const residue = roundPct(drift - allocated);
+        if (residue !== 0 && largestMember?.buckets?.[bucket]) {
+          largestMember.buckets[bucket].attributedUsedPct = clampPct(
+            (largestMember.buckets[bucket].attributedUsedPct || 0) + residue
+          );
+        }
       } else {
-        poolBucket.unattributedUsedPct = clampPct((poolBucket.unattributedUsedPct || 0) + drift);
+        poolBucket.unattributedUsedPct = clampPct(unattrBefore + drift);
       }
     } else {
-      poolBucket.unattributedUsedPct = clampPct((poolBucket.unattributedUsedPct || 0) + drift);
+      poolBucket.unattributedUsedPct = clampPct(unattrBefore + drift);
     }
     poolBucket.lastCalibratedAt = nowIso;
     poolBucket.lastCalibrationDeltaPct = drift;
-  } else if (drift <= -0.05 && Number(poolBucket.unattributedUsedPct || 0) > 0) {
-    const trim = Math.min(Number(poolBucket.unattributedUsedPct || 0), Math.abs(drift));
-    poolBucket.unattributedUsedPct = clampPct(Number(poolBucket.unattributedUsedPct || 0) - trim);
+  } else if (drift <= -0.05) {
+    const trimUnattr = Math.min(unattrBefore, Math.abs(drift));
+    if (trimUnattr > 0) {
+      poolBucket.unattributedUsedPct = clampPct(unattrBefore - trimUnattr);
+    }
+    const excessMembers = roundPct(membersSum - actualCycleUsedPct);
+    if (allowMemberScaleDown && excessMembers >= scaleDownThreshold && membersSum > 0) {
+      scaleMembersToTarget(state, bucket, actualCycleUsedPct);
+      poolBucket.lastCalibrationDeltaPct = -roundPct(trimUnattr + excessMembers);
+    } else if (trimUnattr > 0) {
+      poolBucket.lastCalibrationDeltaPct = -roundPct(trimUnattr);
+    } else {
+      poolBucket.lastCalibrationDeltaPct = 0;
+    }
     poolBucket.lastCalibratedAt = nowIso;
-    poolBucket.lastCalibrationDeltaPct = -roundPct(trim);
   } else {
     poolBucket.lastCalibratedAt = nowIso;
     poolBucket.lastCalibrationDeltaPct = 0;
   }
 }
 
-export function reconcileBucketSnapshot(state, member, bucket, snapshotBucket, nowIso) {
+export function reconcileBucketSnapshot(state, member, bucket, snapshotBucket, nowIso, { postResetEvents = null } = {}) {
   if (!snapshotBucket || typeof snapshotBucket !== 'object') return { rolledOver: false, dropPct: 0 };
 
   const nowMs = nowIso ? (Date.parse(nowIso) || Date.now()) : Date.now();
@@ -688,11 +779,19 @@ export function reconcileBucketSnapshot(state, member, bucket, snapshotBucket, n
   }
   const mb = member.buckets[bucket];
 
-  // Guard against stale out-of-order snapshots from the same member only.
+  // Guard against stale out-of-order snapshots from the same member.
   const snapCapturedMs = snapshotBucket.capturedAt ? Date.parse(snapshotBucket.capturedAt) : NaN;
   const prevCapturedMs = mb.lastSnapshotCapturedAt ? Date.parse(mb.lastSnapshotCapturedAt) : NaN;
   if (Number.isFinite(snapCapturedMs) && Number.isFinite(prevCapturedMs) && snapCapturedMs < prevCapturedMs - 2000) {
     return { rolledOver: false, dropPct: 0, ignoredStale: true };
+  }
+
+  // Guard against cross-member delayed snapshots in shared_pool mode (>15s older than latest pool capture).
+  if (state.policy.mode !== 'individual' && Number.isFinite(snapCapturedMs)) {
+    const poolCapturedMs = poolBucket.lastSnapshotCapturedAt ? Date.parse(poolBucket.lastSnapshotCapturedAt) : NaN;
+    if (Number.isFinite(poolCapturedMs) && snapCapturedMs < poolCapturedMs - 15_000) {
+      return { rolledOver: false, dropPct: 0, ignoredStale: true };
+    }
   }
 
   // Capture previous member values BEFORE mutating so individual mode rollover checks compare properly.
@@ -735,11 +834,21 @@ export function reconcileBucketSnapshot(state, member, bucket, snapshotBucket, n
   // If in individual mode, we still track pool bucket display info if reported by master or first reporter,
   // without attributing pool drops across other members.
   if (state.policy.mode === 'individual') {
+    const indLow = prevOwnRem !== null && prevOwnLow !== null
+      ? Math.min(prevOwnRem, prevOwnLow)
+      : (prevOwnLow !== null ? prevOwnLow : prevOwnRem);
+    const indPending = mb.pendingUpward;
+    const indPendingMs = indPending?.lastSeenAt ? Date.parse(indPending.lastSeenAt) : NaN;
+    const indPendingFresh = !Number.isFinite(indPendingMs) || (nowMs - indPendingMs <= 15 * 60_000);
+    const indDiffCapture = !snapshotBucket.capturedAt || !indPending?.lastCapturedAt || snapshotBucket.capturedAt !== indPending.lastCapturedAt;
+    const indConfirmedUpward = Boolean(
+      indPending && indPendingFresh && indDiffCapture && indLow !== null && clampedNewRem >= indLow + 0.003
+    );
     const indReason = classifyCycleRollover(
       { cycleResetTime: prevOwnReset, remainingFraction: prevOwnRem, cycleLowestRemainingFraction: prevOwnLow },
       clampedNewRem,
       newReset,
-      { nowMs, totalRecordedUsedPct: mb.attributedUsedPct || 0 }
+      { nowMs, totalRecordedUsedPct: mb.attributedUsedPct || 0, isConfirmedUpward: indConfirmedUpward }
     );
     const rolledOver = Boolean(indReason);
     if (member.role === 'master' || poolBucket.remainingFraction === null) {
@@ -751,11 +860,13 @@ export function reconcileBucketSnapshot(state, member, bucket, snapshotBucket, n
       }
       poolBucket.lastSnapshotAt = nowIso;
       poolBucket.lastSnapshotBy = member.memberId;
+      poolBucket.lastSnapshotCapturedAt = snapshotBucket.capturedAt || nowIso;
     }
     mb.ownRemainingFraction = clampedNewRem;
     if (rolledOver) {
       mb.ownResetTime = newReset || null;
       mb.cycleLowestRemainingFraction = clampedNewRem;
+      mb.pendingUpward = null;
       mb.tokens = { input: 0, cacheRead: 0, output: 0, totalCostUnits: 0, turns: 0 };
       mb.arbitratedUsedPct = 0;
       mb.freePoolUsedPct = 0;
@@ -764,7 +875,23 @@ export function reconcileBucketSnapshot(state, member, bucket, snapshotBucket, n
       mb.giftedInPct = 0;
     } else {
       mb.ownResetTime = newReset || prevOwnReset;
-      mb.cycleLowestRemainingFraction = Math.min(prevOwnLow ?? clampedNewRem, clampedNewRem);
+      if (indConfirmedUpward && indLow !== null && clampedNewRem >= indLow + 0.003) {
+        mb.cycleLowestRemainingFraction = clampedNewRem;
+        mb.pendingUpward = null;
+      } else if (indLow !== null && clampedNewRem >= indLow + 0.003) {
+        mb.pendingUpward = {
+          remainingFraction: clampedNewRem,
+          resetTime: newReset,
+          firstSeenAt: indPending?.firstSeenAt || nowIso,
+          lastSeenAt: nowIso,
+          lastCapturedAt: snapshotBucket.capturedAt || null,
+          count: (indPending?.count || 0) + 1,
+        };
+        mb.cycleLowestRemainingFraction = indLow;
+      } else {
+        mb.pendingUpward = null;
+        mb.cycleLowestRemainingFraction = Math.min(prevOwnLow ?? clampedNewRem, clampedNewRem);
+      }
     }
     mb.pendingCostUnits = 0;
     mb.attributedUsedPct = clampPct((1 - clampedNewRem) * 100);
@@ -780,11 +907,14 @@ export function reconcileBucketSnapshot(state, member, bucket, snapshotBucket, n
     poolBucket.remainingFraction = clampedNewRem;
     poolBucket.cycleStartRemainingFraction = 1;
     poolBucket.cycleLowestRemainingFraction = clampedNewRem;
+    poolBucket.lastRawRemainingFraction = clampedNewRem;
+    poolBucket.pendingUpward = null;
     poolBucket.cycleResetTime = newReset || null;
     poolBucket.lastCalibratedAt = nowIso;
     poolBucket.lastCalibrationDeltaPct = 0;
     poolBucket.lastSnapshotAt = nowIso;
     poolBucket.lastSnapshotBy = member.memberId;
+    poolBucket.lastSnapshotCapturedAt = snapshotBucket.capturedAt || nowIso;
     if (Number.isFinite(snapCapturedMs)) {
       mb.lastSnapshotCapturedAt = snapshotBucket.capturedAt;
     }
@@ -806,6 +936,20 @@ export function reconcileBucketSnapshot(state, member, bucket, snapshotBucket, n
     return { rolledOver: false, dropPct: 0 };
   }
 
+  // Subsequent shared_pool snapshots: record raw value and compute monotonic low watermark
+  poolBucket.lastRawRemainingFraction = clampedNewRem;
+  const storedLow = typeof poolBucket.cycleLowestRemainingFraction === 'number' && Number.isFinite(poolBucket.cycleLowestRemainingFraction)
+    ? poolBucket.cycleLowestRemainingFraction
+    : null;
+  const prevLow = storedLow !== null ? Math.min(poolBucket.remainingFraction, storedLow) : poolBucket.remainingFraction;
+  const prevPending = poolBucket.pendingUpward;
+  const prevPendingMs = prevPending?.lastSeenAt ? Date.parse(prevPending.lastSeenAt) : NaN;
+  const pendingFresh = !Number.isFinite(prevPendingMs) || (nowMs - prevPendingMs <= 15 * 60_000);
+  const differentCapture = !snapshotBucket.capturedAt || !prevPending?.lastCapturedAt || snapshotBucket.capturedAt !== prevPending.lastCapturedAt;
+  const isConfirmedUpward = Boolean(
+    prevPending && pendingFresh && differentCapture && clampedNewRem >= prevLow + 0.003
+  );
+
   // Check weekly cycle rollover or official bonus/gift reset for THIS bucket independently
   const membersUsedSum = Object.values(state.members || {}).reduce(
     (sum, m) => sum + Number(m?.buckets?.[bucket]?.attributedUsedPct || 0),
@@ -822,6 +966,7 @@ export function reconcileBucketSnapshot(state, member, bucket, snapshotBucket, n
     nowMs,
     totalRecordedUsedPct,
     hasCycleTransfers,
+    isConfirmedUpward,
   });
   if (rolloverReason) {
     const detail = rolloverBucketCycle(state, bucket, {
@@ -830,7 +975,9 @@ export function reconcileBucketSnapshot(state, member, bucket, snapshotBucket, n
       nowIso,
       reportedBy: member.memberId,
       reason: rolloverReason,
+      postResetEvents: rolloverReason === 'scheduled_reset' ? postResetEvents : null,
     });
+    poolBucket.lastSnapshotCapturedAt = snapshotBucket.capturedAt || nowIso;
     if (Number.isFinite(snapCapturedMs)) {
       state.members[member.memberId].buckets[bucket].lastSnapshotCapturedAt = snapshotBucket.capturedAt;
     }
@@ -842,28 +989,56 @@ export function reconcileBucketSnapshot(state, member, bucket, snapshotBucket, n
     poolBucket.cycleResetTime = newReset;
   }
 
-  const prevRem = poolBucket.remainingFraction;
-  const rawDropPct = (prevRem - clampedNewRem) * 100;
-
   poolBucket.lastSnapshotAt = nowIso;
   poolBucket.lastSnapshotBy = member.memberId;
+  poolBucket.lastSnapshotCapturedAt = snapshotBucket.capturedAt || nowIso;
   if (Number.isFinite(snapCapturedMs)) {
     mb.lastSnapshotCapturedAt = snapshotBucket.capturedAt;
   }
 
-  // Ignore tiny upward jitter due to rolling estimate variance,
-  // and clear stale pendingCostUnits proven to produce 0% pool drop.
-  if (rawDropPct <= 0.0001) {
-    if (poolBucket.cycleLowestRemainingFraction === null || poolBucket.cycleLowestRemainingFraction === undefined) {
-      poolBucket.cycleLowestRemainingFraction = prevRem;
-    }
-    if (clampedNewRem > prevRem) {
+  // Monotonic low-watermark guard: ignore temporary upward bounces so they never inflate members or erode unattributed.
+  if (clampedNewRem >= prevLow - 0.000001) {
+    const upwardGain = Math.round((clampedNewRem - prevLow) * 10000) / 10000;
+    if (isConfirmedUpward && upwardGain >= 0.003) {
+      // Confirmed permanent small upward correction (0.3%..2%): re-anchor watermark and scale members proportionally.
       poolBucket.remainingFraction = clampedNewRem;
+      poolBucket.cycleLowestRemainingFraction = clampedNewRem;
+      poolBucket.pendingUpward = null;
+      latchFreePoolWindow(state, bucket, nowIso, clampedNewRem);
+      calibrateSharedPoolDelta(state, poolBucket, bucket, clampedNewRem, nowIso, {
+        allowPendingAttribution: true,
+        allowMemberScaleDown: true,
+        scaleDownThreshold: 0.05,
+      });
+    } else if (upwardGain >= 0.003) {
+      // First-frame upward bounce: hold low watermark until next independent snapshot confirms.
+      poolBucket.pendingUpward = {
+        remainingFraction: clampedNewRem,
+        resetTime: newReset,
+        firstSeenAt: prevPending?.firstSeenAt || nowIso,
+        lastSeenAt: nowIso,
+        lastCapturedAt: snapshotBucket.capturedAt || null,
+        count: (prevPending?.count || 0) + 1,
+        reportedBy: member.memberId,
+      };
+      poolBucket.remainingFraction = prevLow;
+      poolBucket.cycleLowestRemainingFraction = prevLow;
+      latchFreePoolWindow(state, bucket, nowIso, prevLow);
+      calibrateSharedPoolDelta(state, poolBucket, bucket, prevLow, nowIso, {
+        allowPendingAttribution: true,
+        allowMemberScaleDown: true,
+      });
+    } else {
+      // Flat or pulled back to low watermark: cancel any pending upward candidate.
+      poolBucket.pendingUpward = null;
+      poolBucket.remainingFraction = prevLow;
+      poolBucket.cycleLowestRemainingFraction = prevLow;
+      latchFreePoolWindow(state, bucket, nowIso, prevLow);
+      calibrateSharedPoolDelta(state, poolBucket, bucket, prevLow, nowIso, {
+        allowPendingAttribution: true,
+        allowMemberScaleDown: true,
+      });
     }
-    latchFreePoolWindow(state, bucket, nowIso, clampedNewRem);
-    calibrateSharedPoolDelta(state, poolBucket, bucket, clampedNewRem, nowIso, {
-      allowPendingAttribution: true,
-    });
     for (const m of Object.values(state.members)) {
       const mBucket = m.buckets?.[bucket];
       if (!mBucket || !(mBucket.pendingCostUnits > 0)) continue;
@@ -876,19 +1051,16 @@ export function reconcileBucketSnapshot(state, member, bucket, snapshotBucket, n
         mBucket.pendingCostUnits = 0;
       }
     }
-    return { rolledOver: false, dropPct: 0 };
+    return { rolledOver: false, dropPct: 0, pendingUpwardActive: Boolean(poolBucket.pendingUpward) };
   }
 
-  const dropPct = roundPct(rawDropPct);
-  latchFreePoolWindow(state, bucket, nowIso, prevRem);
-  const postWin = computeBucketResetWindow({ ...poolBucket, remainingFraction: prevRem }, state.policy, bucket, nowMs);
+  // Genuine drop strictly below the cycle low watermark
+  poolBucket.pendingUpward = null;
+  const dropPct = roundPct((prevLow - clampedNewRem) * 100);
+  latchFreePoolWindow(state, bucket, nowIso, prevLow);
+  const postWin = computeBucketResetWindow({ ...poolBucket, remainingFraction: prevLow }, state.policy, bucket, nowMs);
   poolBucket.remainingFraction = clampedNewRem;
-  poolBucket.cycleLowestRemainingFraction = Math.min(
-    typeof poolBucket.cycleLowestRemainingFraction === 'number' && Number.isFinite(poolBucket.cycleLowestRemainingFraction)
-      ? poolBucket.cycleLowestRemainingFraction
-      : clampedNewRem,
-    clampedNewRem
-  );
+  poolBucket.cycleLowestRemainingFraction = clampedNewRem;
   if (postWin.freePoolActive) {
     poolBucket.freePoolUsedPct = roundPct((poolBucket.freePoolUsedPct || 0) + dropPct);
   }
@@ -983,9 +1155,183 @@ export function reconcileBucketSnapshot(state, member, bucket, snapshotBucket, n
 
   calibrateSharedPoolDelta(state, poolBucket, bucket, clampedNewRem, nowIso, {
     allowPendingAttribution: false,
+    allowMemberScaleDown: true,
   });
 
   return { rolledOver: false, dropPct };
+}
+
+/**
+ * Undo the most recent same-cycle erroneous bonus_reset for a bucket and restore/reconcile member usage.
+ */
+export function undoLastBonusRollover(
+  state,
+  caller,
+  { bucket, rescaleToActual = true, nowIso } = {}
+) {
+  if ((state.policy?.mode || 'shared_pool') !== 'shared_pool') {
+    return {
+      ok: false,
+      status: 400,
+      code: 'UNDO_SHARED_POOL_ONLY',
+      error: '仅共享家庭周额度池模式（shared_pool）支持撤销误重置并重新校准。',
+    };
+  }
+  const targetBucket = parseStrictBucket(bucket);
+  if (!targetBucket) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_BUCKET',
+      error: '请指定有效的额度桶（gemini 或 thirdParty）。',
+    };
+  }
+  const poolBucket = state.pool?.[targetBucket];
+  if (!poolBucket) {
+    return {
+      ok: false,
+      status: 404,
+      code: 'BUCKET_NOT_FOUND',
+      error: '未找到指定额度桶状态。',
+    };
+  }
+  const latest = Array.isArray(state.history)
+    ? state.history.find((h) => h?.bucket === targetBucket && !h?.undoneAt)
+    : null;
+  if (
+    !latest ||
+    latest.reason !== 'bonus_reset' ||
+    !latest.previousCycleResetTime ||
+    !poolBucket.cycleResetTime ||
+    latest.previousCycleResetTime !== poolBucket.cycleResetTime
+  ) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'NO_UNDOABLE_ROLLOVER',
+      error: `${BUCKET_LABELS[targetBucket]} 当前没有可撤销的同周期非自然重置记录。`,
+    };
+  }
+
+  const effectiveNowIso = nowIso || new Date().toISOString();
+  let restoredMembersCount = 0;
+  for (const archived of latest.members || []) {
+    const m = state.members?.[archived.memberId];
+    if (!m) {
+      poolBucket.unattributedUsedPct = clampPct(
+        (poolBucket.unattributedUsedPct || 0) + Number(archived.attributedUsedPct || 0)
+      );
+      continue;
+    }
+    if (!m.buckets) m.buckets = {};
+    if (!m.buckets[targetBucket]) m.buckets[targetBucket] = createEmptyBucketStats();
+    const mb = m.buckets[targetBucket];
+    mb.attributedUsedPct = clampPct((mb.attributedUsedPct || 0) + Number(archived.attributedUsedPct || 0));
+    mb.arbitratedUsedPct = clampPct((mb.arbitratedUsedPct || 0) + Number(archived.arbitratedUsedPct || 0));
+    mb.freePoolUsedPct = clampPct((mb.freePoolUsedPct || 0) + Number(archived.freePoolUsedPct || 0));
+    mb.contributedToFreePoolPct = roundPct((mb.contributedToFreePoolPct || 0) + Number(archived.contributedToFreePoolPct || 0));
+    mb.giftedOutPct = roundPct((mb.giftedOutPct || 0) + Number(archived.giftedOutPct || 0));
+    mb.giftedInPct = roundPct((mb.giftedInPct || 0) + Number(archived.giftedInPct || 0));
+    if (!mb.tokens) mb.tokens = { input: 0, cacheRead: 0, output: 0, totalCostUnits: 0, turns: 0 };
+    mb.tokens.input += Number(archived.tokens?.input || 0);
+    mb.tokens.cacheRead += Number(archived.tokens?.cacheRead || 0);
+    mb.tokens.output += Number(archived.tokens?.output || 0);
+    mb.tokens.totalCostUnits += Number(archived.tokens?.totalCostUnits || 0);
+    mb.tokens.turns += Number(archived.tokens?.turns || 0);
+    restoredMembersCount += 1;
+  }
+
+  poolBucket.unattributedUsedPct = clampPct(
+    (poolBucket.unattributedUsedPct || 0) + Number(latest.unattributedUsedPct || 0)
+  );
+  poolBucket.cycleStartRemainingFraction = 1;
+  poolBucket.pendingUpward = null;
+  const rem = typeof poolBucket.remainingFraction === 'number' && Number.isFinite(poolBucket.remainingFraction)
+    ? poolBucket.remainingFraction
+    : 1;
+  const low = typeof poolBucket.cycleLowestRemainingFraction === 'number' && Number.isFinite(poolBucket.cycleLowestRemainingFraction)
+    ? poolBucket.cycleLowestRemainingFraction
+    : rem;
+  const effectiveRem = Math.min(rem, low);
+  poolBucket.remainingFraction = effectiveRem;
+  poolBucket.cycleLowestRemainingFraction = effectiveRem;
+
+  const actualUsedPct = clampPct((1 - effectiveRem) * 100);
+  const beforeMembersSum = roundPct(
+    Object.values(state.members || {}).reduce(
+      (sum, m) => sum + Number(m?.buckets?.[targetBucket]?.attributedUsedPct || 0),
+      0
+    )
+  );
+
+  let resolvedAnomalies = 0;
+  const endedMs = latest.endedAt ? Date.parse(latest.endedAt) : NaN;
+  if (Array.isArray(state.anomalies)) {
+    for (const a of state.anomalies) {
+      if (a?.type === 'unattributed_drop' && a.bucket === targetBucket && !a.resolvedAt) {
+        const aMs = a.timestamp ? Date.parse(a.timestamp) : NaN;
+        if (!Number.isFinite(endedMs) || !Number.isFinite(aMs) || aMs >= endedMs) {
+          a.resolvedAt = effectiveNowIso;
+          a.resolvedBy = caller.displayName || caller.memberId;
+          a.resolution = 'rollover_undone';
+          resolvedAnomalies += 1;
+        }
+      }
+    }
+  }
+
+  if (rescaleToActual) {
+    if (beforeMembersSum > actualUsedPct) {
+      poolBucket.unattributedUsedPct = 0;
+    }
+    calibrateSharedPoolDelta(state, poolBucket, targetBucket, effectiveRem, effectiveNowIso, {
+      allowPendingAttribution: false,
+      allowMemberScaleDown: true,
+      scaleDownThreshold: 0.05,
+    });
+  }
+
+  const afterMembersSum = roundPct(
+    Object.values(state.members || {}).reduce(
+      (sum, m) => sum + Number(m?.buckets?.[targetBucket]?.attributedUsedPct || 0),
+      0
+    )
+  );
+
+  latest.undoneAt = effectiveNowIso;
+  latest.undoneBy = caller.displayName || caller.memberId;
+
+  pushCapped(
+    state.events,
+    {
+      id: `evt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      type: 'rollover_undone',
+      bucket: targetBucket,
+      memberId: caller.memberId,
+      restoredMembersCount,
+      actualUsedPct,
+      beforeMembersSum,
+      afterMembersSum,
+      unattributedUsedPct: roundPct(poolBucket.unattributedUsedPct || 0),
+      message: `母号「${caller.displayName}」撤销了 ${BUCKET_LABELS[targetBucket]} 的同周期误重置，已合并 ${restoredMembersCount} 位成员记录并校准至真实已用 ${actualUsedPct.toFixed(2)}%（成员合计 ${beforeMembersSum.toFixed(2)}% → ${afterMembersSum.toFixed(2)}%，未归因 ${roundPct(poolBucket.unattributedUsedPct || 0).toFixed(2)}%）。`,
+      timestamp: effectiveNowIso,
+    },
+    100
+  );
+
+  return {
+    ok: true,
+    undo: {
+      bucket: targetBucket,
+      restoredMembersCount,
+      actualUsedPct,
+      beforeMembersSum,
+      afterMembersSum,
+      unattributedUsedPct: roundPct(poolBucket.unattributedUsedPct || 0),
+      resolvedAnomalies,
+      timestamp: effectiveNowIso,
+    },
+  };
 }
 
 export function formatResetTime(iso) {

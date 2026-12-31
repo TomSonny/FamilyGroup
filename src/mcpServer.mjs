@@ -341,6 +341,29 @@ export function createQuotaMcpServer() {
   );
 
   server.registerTool(
+    'quota_undo_rollover',
+    {
+      title: 'Undo Erroneous Bonus Rollover',
+      description: '母号撤销指定额度桶最近一次同周期非自然重置（bonus_reset），合并归档成员消耗并重新对齐真实周额度（默认等比例校准误差至 0%）。',
+      inputSchema: {
+        bucket: z.enum(['gemini', 'thirdParty']).describe('要撤销误重置的额度桶：gemini 或 thirdParty'),
+        rescaleToActual: z.boolean().optional().default(true).describe('是否按池子真实已用占比等比例去虚增校准'),
+      },
+    },
+    async (args) => {
+      try {
+        const { undo, status } = await manager.undoLastRollover(args);
+        return okModel({
+          undo,
+          summary: manager.getSafeSummaryForModel(status),
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
     'quota_contribute_quota',
     {
       title: 'Contribute or Gift Remaining Quota',
@@ -727,6 +750,27 @@ export function createQuotaMcpServer() {
   );
 
   server.registerTool(
+    'quota_app_undo_rollover',
+    {
+      title: 'App Undo Erroneous Bonus Rollover',
+      description: 'App-only: undo the most recent same-cycle erroneous bonus_reset and rescale to actual usage.',
+      inputSchema: {
+        bucket: z.enum(['gemini', 'thirdParty']),
+        rescaleToActual: z.boolean().optional().default(true),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        const { undo, status } = await manager.undoLastRollover(args);
+        return okApp({ ...status, lastRolloverUndo: undo }, 'Rollover undone');
+      } catch (err) {
+        return errResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
     'quota_app_contribute_quota',
     {
       title: 'App Contribute or Gift Quota',
@@ -836,7 +880,7 @@ async function main() {
   const server = createQuotaMcpServer();
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  manager.startBackgroundPoller(180_000);
+  manager.startBackgroundPoller(60_000);
 
   const cleanup = () => {
     manager.stopBackgroundPoller();

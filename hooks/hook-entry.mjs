@@ -305,8 +305,20 @@ async function handlePreInvocation(payload, dataDir) {
   let isOffline = false;
   let serverAuthChecked = false;
   const needsShimRefresh = Boolean(state.cachedMemberState?.legacyForceUpdateShim);
+  const isCachedBlocked =
+    state.cachedDecision?.allowed === false ||
+    (Array.isArray(state.cachedMemberState?.blockedBuckets) && state.cachedMemberState.blockedBuckets.length > 0);
+  const hasPendingPostReset = ['gemini', 'thirdParty'].some((b) => {
+    const p = state.cachedPoolState?.[b];
+    if (!p?.cycleResetTime) return false;
+    const rMs = Date.parse(p.cycleResetTime);
+    const sMs = p.lastSnapshotAt ? Date.parse(p.lastSnapshotAt) : NaN;
+    return Number.isFinite(rMs) && rMs <= nowMs && (!Number.isFinite(sMs) || sMs < rMs);
+  });
   const shouldSync =
     needsShimRefresh ||
+    isCachedBlocked ||
+    hasPendingPostReset ||
     (invocationNum === 0 && isStale) ||
     (invocationNum > 0 && (!Number.isFinite(lastOkMs) || nowMs - lastOkMs >= 60_000));
 
@@ -388,6 +400,12 @@ async function handlePreInvocation(payload, dataDir) {
   saveState(dataDir, state);
 
   if (!decision.allowed) {
+    if (
+      config.role === 'member' &&
+      (decision.code === 'MEMBER_LIMIT_EXCEEDED' || decision.code === 'BUCKET_FORBIDDEN')
+    ) {
+      triggerBackgroundRefresh(dataDir, { minIntervalMs: 15_000 });
+    }
     appendHookLog(dataDir, `PreInvocation BLOCK [${decision.code}] conv=${payload.conversationId || ''} model=${effectiveModelName}`);
     return {
       injectSteps: [

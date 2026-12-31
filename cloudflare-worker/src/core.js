@@ -24,6 +24,7 @@ import {
   pushCapped,
   reconcileBucketSnapshot,
   roundPct,
+  undoLastBonusRollover,
 } from './attribution.js';
 
 const STATE_KEY = 'family_state_v1';
@@ -109,14 +110,14 @@ function sanitizeUpdatePolicyPatch(currentPolicy, patch, callerName, nowIso) {
     } else {
       const normalized = normalizeSemver(patch.minRequiredVersion);
       if (!normalized) {
-        return { ok: false, error: 'minRequiredVersion 必须为有效的三段版本号（如 1.3.5）。', code: 'INVALID_VERSION' };
+        return { ok: false, error: 'minRequiredVersion 必须为有效的三段版本号（如 1.3.6）。', code: 'INVALID_VERSION' };
       }
       minRequiredVersion = normalized;
     }
   }
   const forceUpdate = patch.forceUpdate === undefined ? base.forceUpdate : Boolean(patch.forceUpdate);
   if (forceUpdate && !minRequiredVersion) {
-    return { ok: false, error: '开启强制更新时必须指定最低版本号（如 1.3.5）。', code: 'MISSING_MIN_VERSION' };
+    return { ok: false, error: '开启强制更新时必须指定最低版本号（如 1.3.6）。', code: 'MISSING_MIN_VERSION' };
   }
   const updateMessage = patch.updateMessage === undefined
     ? base.updateMessage
@@ -269,9 +270,35 @@ function buildPoolView(state, nowMs = Date.now()) {
       ? win.freePoolRemainingPct
       : (contrib.active ? contrib.remainingPct : 0);
 
+    const membersSum = roundPct(
+      Object.values(state.members || {}).reduce(
+        (sum, m) => sum + Number(m?.buckets?.[b]?.attributedUsedPct || 0),
+        0
+      )
+    );
+    const accountedUsedPct = roundPct(membersSum + Number(p.unattributedUsedPct || 0));
+    const poolUsedPct = typeof p.remainingFraction === 'number' ? clampPct((1 - p.remainingFraction) * 100) : null;
+    const cycleStartFrac = typeof p.cycleStartRemainingFraction === 'number' && Number.isFinite(p.cycleStartRemainingFraction)
+      ? p.cycleStartRemainingFraction
+      : 1;
+    const cycleUsedPct = typeof p.remainingFraction === 'number'
+      ? clampPct((cycleStartFrac - p.remainingFraction) * 100)
+      : null;
+
     out[b] = {
       remainingPct: typeof p.remainingFraction === 'number' ? roundPct(p.remainingFraction * 100) : null,
-      usedPct: typeof p.remainingFraction === 'number' ? clampPct((1 - p.remainingFraction) * 100) : null,
+      usedPct: poolUsedPct,
+      cycleUsedPct,
+      accountedUsedPct,
+      calibrationGapPct: poolUsedPct !== null ? roundPct(poolUsedPct - accountedUsedPct) : 0,
+      pendingUpward: p.pendingUpward
+        ? {
+            remainingPct: roundPct(p.pendingUpward.remainingFraction * 100),
+            firstSeenAt: p.pendingUpward.firstSeenAt,
+            count: p.pendingUpward.count || 1,
+          }
+        : null,
+      needsVerificationSync: Boolean(p.pendingUpward),
       fiveHourRemainingPct: typeof p.fiveHourRemainingFraction === 'number' ? roundPct(p.fiveHourRemainingFraction * 100) : null,
       fiveHourResetTime: p.fiveHourResetTime || null,
       masterFiveHourRemainingPct: typeof p.masterFiveHourRemainingFraction === 'number'
@@ -280,7 +307,7 @@ function buildPoolView(state, nowMs = Date.now()) {
       masterFiveHourResetTime: p.masterFiveHourResetTime || p.fiveHourResetTime || null,
       masterFiveHourSnapshotAt: p.masterFiveHourSnapshotAt || p.lastSnapshotAt || null,
       cycleResetTime: p.cycleResetTime || null,
-      cycleStartRemainingPct: roundPct((typeof p.cycleStartRemainingFraction === 'number' && Number.isFinite(p.cycleStartRemainingFraction) ? p.cycleStartRemainingFraction : 1) * 100),
+      cycleStartRemainingPct: roundPct(cycleStartFrac * 100),
       lastCalibratedAt: p.lastCalibratedAt || p.lastSnapshotAt || null,
       lastCalibrationDeltaPct: roundPct(p.lastCalibrationDeltaPct || 0),
       lastRolloverAt: p.lastRolloverAt || null,
@@ -555,7 +582,7 @@ export class FamilyGroupController {
     const pathname = url.pathname.replace(/\/+$/, '') || '/';
 
     if (method === 'GET' && pathname === '/healthz') {
-      return jsonResponse({ ok: true, service: 'family-quota-guard-sync', version: '1.3.5' });
+      return jsonResponse({ ok: true, service: 'family-quota-guard-sync', version: '1.3.6' });
     }
 
     // POST /api/families/init
@@ -669,6 +696,9 @@ export class FamilyGroupController {
     }
     if (method === 'POST' && subPath === 'arbitrate') {
       return this.handleArbitrate(request, state, caller);
+    }
+    if (method === 'POST' && subPath === 'rollover/undo') {
+      return this.handleUndoRollover(request, state, caller);
     }
     if (method === 'GET' && subPath === 'audit') {
       return jsonResponse({
@@ -929,6 +959,7 @@ export class FamilyGroupController {
 
     const acceptedTurnIds = [];
     const duplicateTurnIds = [];
+    const acceptedByBucket = { gemini: [], thirdParty: [] };
     const seenSet = new Set(state.seenTurnIds || []);
 
     const events = Array.isArray(body.events) ? body.events : [];
@@ -985,6 +1016,15 @@ export class FamilyGroupController {
       mb.pendingCostUnits = (mb.pendingCostUnits || 0) + costUnits;
       mb.lastReportedAt = nowIso;
 
+      acceptedByBucket[bucket].push({
+        memberId: caller.memberId,
+        inputTokens,
+        cacheReadTokens,
+        outputTokens,
+        costUnits,
+        evtMs,
+      });
+
       seenSet.add(turnId);
       state.seenTurnIds.push(turnId);
       if (state.seenTurnIds.length > 500) {
@@ -1003,7 +1043,11 @@ export class FamilyGroupController {
           const snapBucket = normSnap.capturedAt && !normSnap[b].capturedAt
             ? { ...normSnap[b], capturedAt: normSnap.capturedAt }
             : normSnap[b];
-          const res = reconcileBucketSnapshot(state, caller, b, snapBucket, nowIso);
+          const prevResetMs = state.pool?.[b]?.cycleResetTime ? Date.parse(state.pool[b].cycleResetTime) : NaN;
+          const postResetEvents = Number.isFinite(prevResetMs)
+            ? acceptedByBucket[b].filter((e) => Number.isFinite(e.evtMs) && e.evtMs >= prevResetMs - 5_000)
+            : [];
+          const res = reconcileBucketSnapshot(state, caller, b, snapBucket, nowIso, { postResetEvents });
           if (res.rolledOver) {
             rollovers.push(b);
             if (res.detail) rolloverDetails.push(res.detail);
@@ -1033,6 +1077,7 @@ export class FamilyGroupController {
       duplicateTurnIds,
       rollovers,
       rolloverDetails,
+      needsVerificationSync: BUCKETS.some((b) => Boolean(state.pool?.[b]?.pendingUpward)),
       allowed: decision.allowed,
       decision,
       serverTime: nowIso,
@@ -1407,6 +1452,24 @@ export class FamilyGroupController {
     });
   }
 
+  async handleUndoRollover(request, state, caller) {
+    const body = await this.readJson(request);
+    const res = undoLastBonusRollover(state, caller, {
+      bucket: body.bucket,
+      rescaleToActual: body.rescaleToActual === undefined ? true : Boolean(body.rescaleToActual),
+      nowIso: new Date().toISOString(),
+    });
+    if (!res.ok) {
+      return errorResponse(res.error, res.status || 400, res.code || 'UNDO_ROLLOVER_FAILED');
+    }
+    await this.saveState(state);
+    return jsonResponse({
+      ok: true,
+      undo: res.undo,
+      state: buildScopedStateResponse(state, caller, { callerVersion: caller.clientVersion, env: this.env }),
+    });
+  }
+
   _githubUpdateConfig() {
     const repo = String(this.env?.GITHUB_REPO || 'TomSonny/FamilyGroup').trim();
     const branch = String(this.env?.GITHUB_BRANCH || 'main').trim();
@@ -1521,7 +1584,7 @@ export class FamilyGroupController {
       if (latest.ok && latest.remoteVersion) {
         minRequiredVersion = latest.remoteVersion;
       } else if (!minRequiredVersion) {
-        minRequiredVersion = normalizeSemver(caller.clientVersion) || '1.3.5';
+        minRequiredVersion = normalizeSemver(caller.clientVersion) || '1.3.6';
       }
     }
 

@@ -4,7 +4,7 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 
-const app = new App({ name: 'Family Quota Guard', version: '1.3.5' }, {});
+const app = new App({ name: 'Family Quota Guard', version: '1.3.6' }, {});
 
 const uiState = {
   data: null,
@@ -273,7 +273,11 @@ function renderPoolCard(title, poolBucket, mode, opts = {}) {
   const ringTone = remainingRingTone(rem, { isFreePool: isFree });
   const statusTag = isFree
     ? '<span class="fqg-badge ok">自由池开放中</span>'
-    : (b.resetNotice?.active ? '<span class="fqg-badge warn">即将重置</span>' : '');
+    : (b.pendingUpward
+        ? '<span class="fqg-badge warn">待二次确认回升</span>'
+        : (b.resetNotice?.active ? '<span class="fqg-badge warn">即将重置</span>' : ''));
+  const cycleStartPct = typeof b.cycleStartRemainingPct === 'number' ? b.cycleStartRemainingPct : 100;
+  const calGapPct = typeof b.calibrationGapPct === 'number' ? b.calibrationGapPct : 0;
 
   let allocLabel = mode === 'shared_pool' ? '真实额度' : '统计模式';
   let allocHtml = mode === 'shared_pool' ? '100% 全额开放' : '独立额度';
@@ -327,7 +331,18 @@ function renderPoolCard(title, poolBucket, mode, opts = {}) {
               <span class="fqg-muted">${isFree ? '自由池剩余' : '校准次数'}</span>
               <span>${isFree ? fmtPct(b.freePool.remainingPct) : `${b.calibratedSamples || 0} 次`}</span>
             </div>
+            ${cycleStartPct < 99.9 ? `
+              <div class="fqg-kv-row">
+                <span class="fqg-muted">本轮起点</span>
+                <span style="color:var(--fg-warning);">${fmtPct(cycleStartPct)}</span>
+              </div>
+            ` : ''}
           </div>
+          ${Math.abs(calGapPct) >= 0.5 ? `
+            <div class="fqg-actions" style="gap:6px;margin-top:6px;">
+              <span class="fqg-unattr-chip">校准偏差：${fmtPct(Math.abs(calGapPct))}</span>
+            </div>
+          ` : ''}
           ${unattr > 0 ? `
             <div class="fqg-actions" style="gap:6px;margin-top:6px;">
               <span class="fqg-unattr-chip">未归因：${fmtPct(unattr)}</span>
@@ -1049,8 +1064,8 @@ function renderResetFreePoolSection(data) {
 
 function renderForceUpdateGate(data) {
   const enf = data?.updateEnforcement || {};
-  const minVer = enf.minRequiredVersion || data?.policy?.updatePolicy?.minRequiredVersion || '1.3.5';
-  const curVer = data?.pluginVersion || enf.currentVersion || '1.3.5';
+  const minVer = enf.minRequiredVersion || data?.policy?.updatePolicy?.minRequiredVersion || '1.3.6';
+  const curVer = data?.pluginVersion || enf.currentVersion || '1.3.6';
   const note = enf.updateMessage || data?.policy?.updatePolicy?.updateMessage || '';
   const pushedAt = enf.pushedAt || data?.policy?.updatePolicy?.pushedAt || null;
   return `
@@ -1122,7 +1137,7 @@ function renderSetupView() {
         </div>
       </div>
       <div class="fqg-actions">
-        <span class="fqg-badge">${esc(fmtVersion(uiState.data?.pluginVersion || '1.3.5'))}</span>
+        <span class="fqg-badge">${esc(fmtVersion(uiState.data?.pluginVersion || '1.3.6'))}</span>
         <button class="fqg-btn small" data-action="check-update" ${uiState.busy ? 'disabled' : ''}>检查更新</button>
         <span class="fqg-badge warn">未配置</span>
       </div>
@@ -1421,7 +1436,7 @@ function renderMasterPolicy(data) {
   };
   const up = p.updatePolicy || {};
   if (!uiState.pushUpdate.initialized) {
-    uiState.pushUpdate.minVersion = up.minRequiredVersion || data.pluginVersion || '1.3.5';
+    uiState.pushUpdate.minVersion = up.minRequiredVersion || data.pluginVersion || '1.3.6';
     uiState.pushUpdate.forceUpdate = up.forceUpdate !== undefined ? Boolean(up.forceUpdate) : true;
     uiState.pushUpdate.message = up.updateMessage || '';
     uiState.pushUpdate.initialized = true;
@@ -1561,17 +1576,41 @@ function renderMasterPolicy(data) {
       <div class="fqg-card">
         <h3 class="fqg-card-title" style="margin-bottom:8px;">历史周周期归档 (${history.length})</h3>
         <div class="fqg-list">
-          ${history.slice(0, 6).map((h) => `
-            <div class="fqg-list-item">
-              <div class="fqg-split">
-                <strong>${h.bucket === 'thirdParty' ? 'Claude/GPT 3P' : 'Gemini'} 周期结束</strong>
-                <span class="fqg-muted">${esc(fmtTime(h.endedAt))}</span>
+          ${history.slice(0, 6).map((h) => {
+            const latestActiveForBucket = history.find((x) => x.bucket === h.bucket && !x.undoneAt);
+            const canUndo =
+              latestActiveForBucket === h &&
+              !h.undoneAt &&
+              h.reason === 'bonus_reset' &&
+              p.mode === 'shared_pool' &&
+              Boolean(h.previousCycleResetTime && data.poolState?.[h.bucket]?.cycleResetTime && h.previousCycleResetTime === data.poolState[h.bucket].cycleResetTime);
+            const undoKey = `undo-rollover:${h.bucket}`;
+            const isConfirmUndo = uiState.confirmActionKey === undoKey;
+            const prevPctTxt = typeof h.previousRemainingFraction === 'number' ? fmtPct(h.previousRemainingFraction * 100) : null;
+            const newPctTxt = typeof h.newRemainingFraction === 'number' ? fmtPct(h.newRemainingFraction * 100) : null;
+            const reasonBadge = h.undoneAt
+              ? '<span class="fqg-badge">已撤销</span>'
+              : (h.reason === 'bonus_reset'
+                  ? '<span class="fqg-badge warn">非自然/重置卡重置</span>'
+                  : '<span class="fqg-badge ok">自然周刷新</span>');
+            return `
+              <div class="fqg-list-item">
+                <div class="fqg-split">
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                    <strong>${h.bucket === 'thirdParty' ? 'Claude/GPT 3P' : 'Gemini'} 周期结束</strong>
+                    ${reasonBadge}
+                  </div>
+                  <div class="fqg-actions" style="gap:6px;">
+                    ${canUndo ? `<button class="fqg-btn small warn" data-action="undo-rollover" data-bucket="${esc(h.bucket)}" ${uiState.busy ? 'disabled' : ''}>${isConfirmUndo ? '确认撤销误重置？' : '撤销误重置并校准'}</button>` : ''}
+                    <span class="fqg-muted">${esc(fmtTime(h.endedAt))}</span>
+                  </div>
+                </div>
+                <div class="fqg-muted" style="margin-top:4px;">
+                  ${prevPctTxt !== null && newPctTxt !== null ? `余量：${prevPctTxt} → ${newPctTxt} · ` : ''}无归因：${fmtPct(h.unattributedUsedPct || 0)} · 成员归档：${(h.members || []).map((x) => `${esc(x.displayName)} ${fmtPct(x.attributedUsedPct)}`).join(' / ')}
+                </div>
               </div>
-              <div class="fqg-muted">
-                无归因：${fmtPct(h.unattributedUsedPct || 0)} · 成员归档：${(h.members || []).map((x) => `${esc(x.displayName)} ${fmtPct(x.attributedUsedPct)}`).join(' / ')}
-              </div>
-            </div>
-          `).join('')}
+            `;
+          }).join('')}
         </div>
       </div>
     ` : ''}
@@ -1600,7 +1639,7 @@ function renderMasterView(data) {
         </div>
       </div>
       <div class="fqg-actions">
-        <span class="fqg-badge">${esc(fmtVersion(data.pluginVersion || '1.3.5'))}</span>
+        <span class="fqg-badge">${esc(fmtVersion(data.pluginVersion || '1.3.6'))}</span>
         <button class="fqg-btn small" data-action="check-update" ${uiState.busy ? 'disabled' : ''}>检查更新</button>
         ${p.mode === 'shared_pool' ? `<button class="fqg-btn small" data-action="toggle-contribute" ${uiState.busy ? 'disabled' : ''}>${uiState.contribute.open ? '收起贡献' : '贡献/赠予额度'}</button>` : ''}
         <span class="fqg-badge info">母号管理</span>
@@ -1719,7 +1758,7 @@ function renderMemberView(data) {
         </div>
       </div>
       <div class="fqg-actions">
-        <span class="fqg-badge">${esc(fmtVersion(data.pluginVersion || '1.3.5'))}</span>
+        <span class="fqg-badge">${esc(fmtVersion(data.pluginVersion || '1.3.6'))}</span>
         <button class="fqg-btn small" data-action="check-update" ${uiState.busy ? 'disabled' : ''}>检查更新</button>
         ${statusBadge}
         <button class="fqg-btn small primary" data-action="sync-now" ${uiState.busy ? 'disabled' : ''}>${uiState.busy ? '同步中...' : '立即同步'}</button>
@@ -2051,10 +2090,10 @@ root.addEventListener('click', async (ev) => {
       );
       render();
     } else if (action === 'up-fill-current') {
-      uiState.pushUpdate.minVersion = uiState.data?.pluginVersion || '1.3.5';
+      uiState.pushUpdate.minVersion = uiState.data?.pluginVersion || '1.3.6';
       render();
     } else if (action === 'push-force-update') {
-      const minRequiredVersion = document.getElementById('up-min-version')?.value.trim() || uiState.data?.pluginVersion || '1.3.5';
+      const minRequiredVersion = document.getElementById('up-min-version')?.value.trim() || uiState.data?.pluginVersion || '1.3.6';
       const forceUpdate = Boolean(document.getElementById('up-force-toggle')?.checked);
       const updateMessage = document.getElementById('up-message')?.value.trim() || '';
       uiState.pushUpdate = { minVersion: minRequiredVersion, forceUpdate, message: updateMessage, initialized: true };
@@ -2082,7 +2121,7 @@ root.addEventListener('click', async (ev) => {
       showToast(`已按远端最新版推送强制热更新 v${up?.minRequiredVersion || ''}`);
     } else if (action === 'clear-force-update') {
       await callAppTool('quota_app_push_update', {
-        minRequiredVersion: uiState.pushUpdate.minVersion || uiState.data?.pluginVersion || '1.3.5',
+        minRequiredVersion: uiState.pushUpdate.minVersion || uiState.data?.pluginVersion || '1.3.6',
         forceUpdate: false,
         updateMessage: uiState.pushUpdate.message || '',
       });
@@ -2136,6 +2175,19 @@ root.addEventListener('click', async (ev) => {
         uiState.arbitrate.note = '';
       }
       showToast(`已将 ${Number(last?.distributedPct || arb.distributedPct).toFixed(2)}% 平摊给 ${last?.memberCount || arb.selectedIds.length} 位成员${rem > 0 ? `，剩余未归因 ${rem.toFixed(2)}%` : ''}`);
+      render();
+    } else if (action === 'undo-rollover') {
+      const bucket = btn.dataset.bucket === 'thirdParty' ? 'thirdParty' : 'gemini';
+      const key = `undo-rollover:${bucket}`;
+      if (uiState.confirmActionKey !== key) {
+        uiState.confirmActionKey = key;
+        render();
+        return;
+      }
+      uiState.confirmActionKey = null;
+      const res = await callAppTool('quota_app_undo_rollover', { bucket, rescaleToActual: true });
+      const u = res?.lastRolloverUndo;
+      showToast(`已撤销误重置并校准：成员合计 ${Number(u?.beforeMembersSum || 0).toFixed(2)}% → ${Number(u?.afterMembersSum || 0).toFixed(2)}%（真实已用 ${Number(u?.actualUsedPct || 0).toFixed(2)}%）`);
       render();
     } else if (action === 'disconnect') {
       if (uiState.confirmActionKey !== 'disconnect') {

@@ -28,14 +28,14 @@ export function findAgyBinary() {
   return 'agy';
 }
 
-export function parseAgyUsageJson(rawObj) {
+export function parseAgyUsageJson(rawObj, capturedAt = new Date().toISOString()) {
   const groups = rawObj?.command?.data?.groups || rawObj?.groups;
   if (!Array.isArray(groups)) {
     throw new Error('agy usage JSON 缺少 groups 字段。');
   }
 
   const snapshot = {
-    capturedAt: new Date().toISOString(),
+    capturedAt,
     gemini: {
       weeklyRemainingFraction: null,
       weeklyResetTime: null,
@@ -82,6 +82,7 @@ export function parseAgyUsageJson(rawObj) {
 
 export function collectAgyUsage({ timeoutMs = 25000 } = {}) {
   const agyBin = findAgyBinary();
+  const startedAt = new Date().toISOString();
   return new Promise((resolve, reject) => {
     execFile(
       agyBin,
@@ -105,7 +106,7 @@ export function collectAgyUsage({ timeoutMs = 25000 } = {}) {
           const text = String(stdout || '').trim();
           const jsonStart = text.indexOf('{');
           const parsed = JSON.parse(jsonStart >= 0 ? text.slice(jsonStart) : text);
-          resolve(parseAgyUsageJson(parsed));
+          resolve(parseAgyUsageJson(parsed, startedAt));
         } catch (parseErr) {
           reject(new Error(`解析 agy usage --json 输出失败: ${parseErr.message}`));
         }

@@ -1789,8 +1789,11 @@ async function main() {
       const ctUnlim = await mkCtMember('不限成员', null);
       const ctZero = await mkCtMember('禁用成员', 0);
 
-      // Seed usage: A=10% used (20% rem), B=20% used (blocked), C=10% used (blocked)
+      // Seed usage: A=10% used (20% rem), B=20% used (blocked), C=10% used (blocked); pool remaining=60% (exact 40% used)
       const ctRaw = await ctMock.storage.get('family_state_v1');
+      ctRaw.pool.gemini.remainingFraction = 0.60;
+      ctRaw.pool.gemini.cycleLowestRemainingFraction = 0.60;
+      ctRaw.pool.gemini.unattributedUsedPct = 0;
       ctRaw.members[ctA.id].buckets.gemini.attributedUsedPct = 10;
       ctRaw.members[ctB.id].buckets.gemini.attributedUsedPct = 20;
       ctRaw.members[ctC.id].buckets.gemini.attributedUsedPct = 10;
@@ -1868,13 +1871,13 @@ async function main() {
       assert.equal(cAuth.data.code, 'OK_FREE_POOL');
       assert.equal(cAuth.data.decision.freePoolSource, 'contributed');
 
-      // C consumes 4% -> pool 0.70 -> 0.66; contributedUsed=4, rem=2.5, C personalUsed stays 10!
+      // C consumes 4% -> pool 0.60 -> 0.56; contributedUsed=4, rem=2.5, C personalUsed stays 10!
       const cRep = await api(ctMock.url, '/api/families/fam_ct/report', {
         method: 'POST',
         token: ctC.token,
         body: {
           events: [{ turnId: 'ct-c-1', bucket: 'gemini', costUnits: 1000, inputTokens: 500, outputTokens: 200 }],
-          snapshot: { gemini: { weeklyRemainingFraction: 0.66, weeklyResetTime: ctReset } },
+          snapshot: { gemini: { weeklyRemainingFraction: 0.56, weeklyResetTime: ctReset } },
         },
       });
       assert.equal(cRep.data.poolState.gemini.freePool.contributedUsedPct, 4);
@@ -1894,8 +1897,9 @@ async function main() {
       assert.equal(cLowPoolAllow.data.allowed, true);
       assert.equal(cLowPoolAllow.data.code, 'OK_FREE_POOL');
       assert.equal(cLowPoolAllow.data.policy.reserveFloorPct.gemini, 0);
-      // Restore pool remaining to 0.66
-      ctRawFloor.pool.gemini.remainingFraction = 0.66;
+      // Restore pool remaining to 0.56
+      ctRawFloor.pool.gemini.remainingFraction = 0.56;
+      ctRawFloor.pool.gemini.cycleLowestRemainingFraction = 0.56;
       await ctMock.storage.put('family_state_v1', ctRawFloor);
 
       // Validations
@@ -2059,15 +2063,15 @@ async function main() {
       assert.equal(upgradedAuth.data.memberState.legacyForceUpdateShim, undefined);
       assert.equal(upgradedAuth.data.memberState.updateRequired, false);
 
-      // Master pushes future v1.3.6 -> local v1.3.5 hook blocks with UPDATE_REQUIRED without legacy shim,
+      // Master pushes future v1.3.7 -> local v1.3.6 hook blocks with UPDATE_REQUIRED without legacy shim,
       // PreToolUse still exempts quota_hot_update and quota_open_dashboard while denying other tools
       await api(upMock.url, '/api/families/fam_up/updates/push', {
         method: 'POST', token: upMasterTok,
-        body: { minRequiredVersion: '1.3.6', forceUpdate: true, updateMessage: '未来版本' },
+        body: { minRequiredVersion: '1.3.7', forceUpdate: true, updateMessage: '未来版本' },
       });
       const futureAuth = await api(upMock.url, '/api/families/fam_up/authorize', {
         method: 'POST', token: upMemTok,
-        body: { modelName: 'gemini-4-neon', hookVersion: '1.3.5' },
+        body: { modelName: 'gemini-4-neon', hookVersion: '1.3.6' },
       });
       assert.equal(futureAuth.data.allowed, false);
       assert.equal(futureAuth.data.code, 'UPDATE_REQUIRED');
@@ -2088,7 +2092,7 @@ async function main() {
       const preUpBlock = await runHook('PreInvocation', { conversationId: 'conv-up', invocationNum: 0, modelName: 'gemini-4-neon' }, upDataDir);
       assertStrictPreInvocationSchema(preUpBlock.parsed);
       assert.equal(preUpBlock.parsed.terminationBehavior, 'terminate');
-      assert.ok(preUpBlock.parsed.injectSteps[0].errorMessage.userMessage.includes('1.3.6'));
+      assert.ok(preUpBlock.parsed.injectSteps[0].errorMessage.userMessage.includes('1.3.7'));
 
       const toolOther = await runHook('PreToolUse', { toolCall: { name: 'run_command', args: {} } }, upDataDir);
       assert.equal(toolOther.parsed.decision, 'deny');
@@ -2098,7 +2102,7 @@ async function main() {
       // Clearing forceUpdate immediately unblocks
       await api(upMock.url, '/api/families/fam_up/updates/push', {
         method: 'POST', token: upMasterTok,
-        body: { minRequiredVersion: '1.3.5', forceUpdate: false },
+        body: { minRequiredVersion: '1.3.6', forceUpdate: false },
       });
       const clearedAuth = await api(upMock.url, '/api/families/fam_up/authorize', {
         method: 'POST', token: upMemTok,
@@ -2478,7 +2482,7 @@ async function main() {
       assert.equal(calSnap.data.poolState.gemini.lastCalibrationDeltaPct, 8);
       assert.equal(calSnap.data.members.find((m) => m.memberId === calIdA).usage.gemini.attributedUsedPct, 12);
 
-      // Partial bonus refill (0.70 -> 0.80) resets cycleStartRemainingPct to 80 and avoids false 20% drift
+      // Partial bonus refill (0.70 -> 0.80) keeps cycleStartRemainingPct anchored at 100 and accounts 20% used
       const cRaw2 = await calMock.storage.get('family_state_v1');
       cRaw2.pool.gemini.remainingFraction = 0.70;
       cRaw2.pool.gemini.cycleLowestRemainingFraction = 0.70;
@@ -2489,12 +2493,15 @@ async function main() {
         body: { snapshot: { gemini: { weeklyRemainingFraction: 0.80, weeklyResetTime: cReset1 } } },
       });
       assert.deepEqual(partialRefill.data.rollovers, ['gemini']);
-      assert.equal(partialRefill.data.poolState.gemini.cycleStartRemainingPct, 80);
+      assert.equal(partialRefill.data.poolState.gemini.cycleStartRemainingPct, 100);
+      assert.equal(partialRefill.data.poolState.gemini.unattributedUsedPct, 20);
+      assert.ok(Math.abs(partialRefill.data.poolState.gemini.usedPct - partialRefill.data.poolState.gemini.accountedUsedPct) <= 0.05);
       const postRefillCheck = await api(calMock.url, '/api/families/fam_cal/report', {
         method: 'POST', token: calMasterTok,
         body: { snapshot: { gemini: { weeklyRemainingFraction: 0.80, weeklyResetTime: cReset1 } } },
       });
-      assert.equal(postRefillCheck.data.poolState.gemini.unattributedUsedPct, 0, 'Partial refill baseline must prevent false drift');
+      assert.equal(postRefillCheck.data.poolState.gemini.unattributedUsedPct, 20, '100%-anchored partial refill keeps accounted used aligned with real 20% used');
+      assert.ok(Math.abs(postRefillCheck.data.poolState.gemini.usedPct - postRefillCheck.data.poolState.gemini.accountedUsedPct) <= 0.05);
 
       // 3a. Reset-card manual reset from exhausted pool (0.00 -> 1.00, reset_time: null)
       const cRaw3 = await calMock.storage.get('family_state_v1');
@@ -2848,6 +2855,312 @@ async function main() {
       }
     }
     logPass('7k. Proxy transport, Free Pool vs offline timeout, contributed overflow, post-reset window, clock offset & state race');
+
+    // 7l. Strict <=1% Conservation, Anti-Jitter Ratchet, 2-Frame Confirmation, Instant Reset Sync & Undo Rollover E2E
+    const consMock = await startMockWorkerServer();
+    try {
+      const nowBase = Date.now();
+      const rCycle1 = new Date(nowBase + 7 * 86400_000).toISOString();
+      const rCycle2 = new Date(Date.parse(rCycle1) + 7 * 86400_000).toISOString();
+      const rCardShift = new Date(Date.parse(rCycle2) + 15 * 60_000).toISOString();
+      const checkGap = (poolG, label) => {
+        const gap = Math.abs((poolG.usedPct ?? 0) - (poolG.accountedUsedPct ?? 0));
+        assert.ok(gap <= 0.05, `${label}: expected gap <= 0.05%, got ${gap}% (used=${poolG.usedPct}, accounted=${poolG.accountedUsedPct})`);
+      };
+
+      const ci = await api(consMock.url, '/api/families/init', {
+        method: 'POST',
+        body: {
+          familyId: 'fam_cons',
+          displayName: '母号管理员',
+          snapshot: { gemini: { weeklyRemainingFraction: 1.0, weeklyResetTime: rCycle1 } },
+        },
+      });
+      const cMasterTok = ci.data.masterToken;
+      const cMasterId = ci.data.masterMemberId;
+      const cInv = await api(consMock.url, '/api/families/fam_cons/invites', {
+        method: 'POST', token: cMasterTok,
+        body: { geminiWeeklyLimitPct: 60, thirdPartyWeeklyLimitPct: 50, maxUses: 2 },
+      });
+      const cJoinA = await api(consMock.url, '/api/families/fam_cons/join', {
+        method: 'POST', body: { inviteCode: cInv.data.invite.code, displayName: '藏云' },
+      });
+      const cTokA = cJoinA.data.memberToken;
+      const cIdA = cJoinA.data.memberId;
+
+      // 1) Exact production incident replay: 100% -> 94.602% -> 95.437% -> 94.602% -> 92.583%
+      const s1 = await api(consMock.url, '/api/families/fam_cons/report', {
+        method: 'POST', token: cTokA,
+        body: {
+          events: [{ turnId: 'inc-a1', bucket: 'gemini', costUnits: 5000, inputTokens: 1000, outputTokens: 200, timestamp: new Date(nowBase).toISOString() }],
+          snapshot: { gemini: { weeklyRemainingFraction: 0.94602, weeklyResetTime: rCycle1, capturedAt: new Date(nowBase + 1000).toISOString() } },
+        },
+      });
+      assert.deepEqual(s1.data.rollovers, []);
+      checkGap(s1.data.poolState.gemini, 'inc-s1');
+
+      const s2 = await api(consMock.url, '/api/families/fam_cons/report', {
+        method: 'POST', token: cMasterTok,
+        body: {
+          snapshot: { gemini: { weeklyRemainingFraction: 0.95437, weeklyResetTime: rCycle1, capturedAt: new Date(nowBase + 2000).toISOString() } },
+        },
+      });
+      assert.deepEqual(s2.data.rollovers, [], 'Single-frame +0.835% bounce must NOT trigger bonus_reset');
+      assert.equal(s2.data.needsVerificationSync, true);
+      assert.equal(s2.data.poolState.gemini.remainingPct, 94.602, 'Low watermark must stay locked at 94.602%');
+      checkGap(s2.data.poolState.gemini, 'inc-s2');
+
+      const s3 = await api(consMock.url, '/api/families/fam_cons/report', {
+        method: 'POST', token: cMasterTok,
+        body: {
+          snapshot: { gemini: { weeklyRemainingFraction: 0.94602, weeklyResetTime: rCycle1, capturedAt: new Date(nowBase + 3000).toISOString() } },
+        },
+      });
+      assert.deepEqual(s3.data.rollovers, []);
+      assert.equal(s3.data.needsVerificationSync, false);
+      assert.equal(s3.data.anomalies.length, 0, 'Pullback to low watermark must NOT raise unattributed_drop anomaly');
+      checkGap(s3.data.poolState.gemini, 'inc-s3');
+
+      const s4 = await api(consMock.url, '/api/families/fam_cons/report', {
+        method: 'POST', token: cTokA,
+        body: {
+          events: [{ turnId: 'inc-a2', bucket: 'gemini', costUnits: 2000, inputTokens: 400, outputTokens: 80, timestamp: new Date(nowBase + 3500).toISOString() }],
+          snapshot: { gemini: { weeklyRemainingFraction: 0.92583, weeklyResetTime: rCycle1, capturedAt: new Date(nowBase + 4000).toISOString() } },
+        },
+      });
+      assert.deepEqual(s4.data.rollovers, []);
+      assert.equal(s4.data.poolState.gemini.unattributedUsedPct, 0);
+      assert.equal(s4.data.memberState.usage.gemini.attributedUsedPct, 7.417);
+      checkGap(s4.data.poolState.gemini, 'inc-s4');
+
+      // 2) Repeated +0.4% jitter + pullback loop with active member must NOT inflate members or erode unattributed
+      const cRawJ = await consMock.storage.get('family_state_v1');
+      cRawJ.pool.gemini.unattributedUsedPct = 1.0;
+      cRawJ.members[cIdA].buckets.gemini.attributedUsedPct = 6.417;
+      await consMock.storage.put('family_state_v1', cRawJ);
+      for (let i = 0; i < 4; i++) {
+        const tsJ = nowBase + 10_000 + i * 2000;
+        const up = await api(consMock.url, '/api/families/fam_cons/report', {
+          method: 'POST', token: cMasterTok,
+          body: { snapshot: { gemini: { weeklyRemainingFraction: 0.92983, weeklyResetTime: rCycle1, capturedAt: new Date(tsJ).toISOString() } } },
+        });
+        assert.deepEqual(up.data.rollovers, []);
+        assert.equal(up.data.poolState.gemini.unattributedUsedPct, 1.0, 'Jitter must not erode unattributedUsedPct');
+        checkGap(up.data.poolState.gemini, `jitter-up-${i}`);
+        const dn = await api(consMock.url, '/api/families/fam_cons/report', {
+          method: 'POST', token: cTokA,
+          body: {
+            events: [{ turnId: `jit-ev-${i}`, bucket: 'gemini', costUnits: 500, inputTokens: 50, outputTokens: 10, timestamp: new Date(tsJ + 500).toISOString() }],
+            snapshot: { gemini: { weeklyRemainingFraction: 0.92583, weeklyResetTime: rCycle1, capturedAt: new Date(tsJ + 1000).toISOString() } },
+          },
+        });
+        assert.equal(dn.data.poolState.gemini.unattributedUsedPct, 1.0);
+        checkGap(dn.data.poolState.gemini, `jitter-dn-${i}`);
+      }
+      const afterJit = await api(consMock.url, '/api/families/fam_cons/state', { token: cMasterTok });
+      assert.equal(afterJit.data.members.find((m) => m.memberId === cIdA).usage.gemini.attributedUsedPct, 6.417);
+
+      // 3) Confirmed 2-frame permanent small upward refund (0.946 -> 0.954 -> 0.954): no cycle wipe, scales members from 5.4% to 4.6%
+      const cRawRef = await consMock.storage.get('family_state_v1');
+      cRawRef.pool.gemini.remainingFraction = 0.946;
+      cRawRef.pool.gemini.cycleLowestRemainingFraction = 0.946;
+      cRawRef.pool.gemini.unattributedUsedPct = 0;
+      cRawRef.pool.gemini.pendingUpward = null;
+      cRawRef.pool.gemini.lastSnapshotCapturedAt = new Date(nowBase + 20_000).toISOString();
+      cRawRef.members[cIdA].buckets.gemini.attributedUsedPct = 4.05;
+      cRawRef.members[cMasterId].buckets.gemini.attributedUsedPct = 1.35;
+      await consMock.storage.put('family_state_v1', cRawRef);
+      const ref1 = await api(consMock.url, '/api/families/fam_cons/report', {
+        method: 'POST', token: cMasterTok,
+        body: { snapshot: { gemini: { weeklyRemainingFraction: 0.954, weeklyResetTime: rCycle1, capturedAt: new Date(nowBase + 21_000).toISOString() } } },
+      });
+      assert.deepEqual(ref1.data.rollovers, []);
+      assert.equal(ref1.data.needsVerificationSync, true);
+      const ref2 = await api(consMock.url, '/api/families/fam_cons/report', {
+        method: 'POST', token: cMasterTok,
+        body: { snapshot: { gemini: { weeklyRemainingFraction: 0.954, weeklyResetTime: rCycle1, capturedAt: new Date(nowBase + 22_000).toISOString() } } },
+      });
+      assert.deepEqual(ref2.data.rollovers, [], 'Confirmed +0.8% refund must NOT wipe cycle');
+      assert.equal(ref2.data.poolState.gemini.remainingPct, 95.4);
+      assert.equal(ref2.data.poolState.gemini.accountedUsedPct, 4.6);
+      checkGap(ref2.data.poolState.gemini, 'confirmed-small-refund');
+      assert.ok(ref2.data.members.find((m) => m.memberId === cIdA).usage.gemini.attributedUsedPct > 3.4);
+
+      // 4) Natural reset with post-reset events + 0.978 snapshot -> attributes 2.2%; reset-card shift + 0.94 -> 6% unattributed
+      const natRep = await api(consMock.url, '/api/families/fam_cons/report', {
+        method: 'POST', token: cTokA,
+        body: {
+          events: [{ turnId: 'nat-post-1', bucket: 'gemini', costUnits: 5000, inputTokens: 1000, outputTokens: 200, timestamp: new Date(Date.parse(rCycle1) + 2000).toISOString() }],
+          snapshot: { gemini: { weeklyRemainingFraction: 0.978, weeklyResetTime: rCycle2, capturedAt: new Date(Date.parse(rCycle1) + 5000).toISOString() } },
+        },
+      });
+      assert.deepEqual(natRep.data.rollovers, ['gemini']);
+      assert.equal(natRep.data.rolloverDetails[0].reason, 'scheduled_reset');
+      assert.equal(natRep.data.poolState.gemini.cycleStartRemainingPct, 100);
+      assert.equal(natRep.data.memberState.usage.gemini.attributedUsedPct, 2.2);
+      assert.equal(natRep.data.poolState.gemini.unattributedUsedPct, 0);
+      assert.equal(natRep.data.poolState.gemini.calibrationGapPct, 0);
+
+      const cardRep = await api(consMock.url, '/api/families/fam_cons/report', {
+        method: 'POST', token: cMasterTok,
+        body: {
+          snapshot: { gemini: { weeklyRemainingFraction: 0.94, weeklyResetTime: rCardShift, capturedAt: new Date(Date.parse(rCycle1) + 60_000).toISOString() } },
+        },
+      });
+      assert.deepEqual(cardRep.data.rollovers, ['gemini']);
+      assert.equal(cardRep.data.rolloverDetails[0].reason, 'bonus_reset');
+      assert.equal(cardRep.data.members.find((m) => m.memberId === cIdA).usage.gemini.attributedUsedPct, 0);
+      assert.equal(cardRep.data.poolState.gemini.unattributedUsedPct, 6);
+      assert.equal(cardRep.data.poolState.gemini.calibrationGapPct, 0);
+
+      // 5) Over-recorded member inflation self-heal (12% recorded vs 8% actual -> scaled down to 8%)
+      const cRawInf = await consMock.storage.get('family_state_v1');
+      cRawInf.pool.gemini.remainingFraction = 0.92;
+      cRawInf.pool.gemini.cycleLowestRemainingFraction = 0.92;
+      cRawInf.pool.gemini.unattributedUsedPct = 0;
+      cRawInf.members[cIdA].buckets.gemini.attributedUsedPct = 9;
+      cRawInf.members[cMasterId].buckets.gemini.attributedUsedPct = 3;
+      await consMock.storage.put('family_state_v1', cRawInf);
+      const healInf = await api(consMock.url, '/api/families/fam_cons/report', {
+        method: 'POST', token: cMasterTok,
+        body: { snapshot: { gemini: { weeklyRemainingFraction: 0.92, weeklyResetTime: rCardShift } } },
+      });
+      assert.equal(healInf.data.poolState.gemini.accountedUsedPct, 8);
+      assert.equal(healInf.data.members.find((m) => m.memberId === cIdA).usage.gemini.attributedUsedPct, 6);
+      assert.equal(healInf.data.members.find((m) => m.memberId === cMasterId).usage.gemini.attributedUsedPct, 2);
+      checkGap(healInf.data.poolState.gemini, 'inflation-heal');
+
+      // 6) Single-frame +3% jump (0.90 -> 0.93) holds pendingUpward; pullback cancels; 2 consecutive 0.93 confirm bonus_reset
+      const cRawJ3 = await consMock.storage.get('family_state_v1');
+      cRawJ3.pool.gemini.remainingFraction = 0.90;
+      cRawJ3.pool.gemini.cycleLowestRemainingFraction = 0.90;
+      cRawJ3.pool.gemini.unattributedUsedPct = 2;
+      await consMock.storage.put('family_state_v1', cRawJ3);
+      const j3a = await api(consMock.url, '/api/families/fam_cons/report', {
+        method: 'POST', token: cMasterTok,
+        body: { snapshot: { gemini: { weeklyRemainingFraction: 0.93, weeklyResetTime: rCardShift } } },
+      });
+      assert.deepEqual(j3a.data.rollovers, []);
+      assert.equal(j3a.data.needsVerificationSync, true);
+      const j3Back = await api(consMock.url, '/api/families/fam_cons/report', {
+        method: 'POST', token: cMasterTok,
+        body: { snapshot: { gemini: { weeklyRemainingFraction: 0.90, weeklyResetTime: rCardShift } } },
+      });
+      assert.deepEqual(j3Back.data.rollovers, []);
+      assert.equal(j3Back.data.needsVerificationSync, false);
+      const j3c1 = await api(consMock.url, '/api/families/fam_cons/report', {
+        method: 'POST', token: cMasterTok,
+        body: { snapshot: { gemini: { weeklyRemainingFraction: 0.93, weeklyResetTime: rCardShift } } },
+      });
+      assert.deepEqual(j3c1.data.rollovers, []);
+      assert.equal(j3c1.data.needsVerificationSync, true);
+      const j3c2 = await api(consMock.url, '/api/families/fam_cons/report', {
+        method: 'POST', token: cMasterTok,
+        body: { snapshot: { gemini: { weeklyRemainingFraction: 0.93, weeklyResetTime: rCardShift } } },
+      });
+      assert.deepEqual(j3c2.data.rollovers, ['gemini']);
+      assert.equal(j3c2.data.poolState.gemini.unattributedUsedPct, 7);
+      assert.equal(j3c2.data.poolState.gemini.calibrationGapPct, 0);
+
+      // 7) Pool-level cross-member stale snapshot guard (30s older capture from another member is ignored)
+      const latestCapMs = Date.parse(rCardShift) - 100_000;
+      const cRawSt = await consMock.storage.get('family_state_v1');
+      cRawSt.pool.gemini.lastSnapshotCapturedAt = new Date(latestCapMs).toISOString();
+      cRawSt.pool.gemini.remainingFraction = 0.93;
+      cRawSt.pool.gemini.cycleLowestRemainingFraction = 0.93;
+      cRawSt.members[cIdA].buckets.gemini.lastSnapshotCapturedAt = null;
+      await consMock.storage.put('family_state_v1', cRawSt);
+      const staleCross = await api(consMock.url, '/api/families/fam_cons/report', {
+        method: 'POST', token: cTokA,
+        body: { snapshot: { gemini: { weeklyRemainingFraction: 0.80, weeklyResetTime: rCardShift, capturedAt: new Date(latestCapMs - 30_000).toISOString() } } },
+      });
+      assert.equal(staleCross.data.poolState.gemini.remainingPct, 93, 'Cross-member stale snapshot must be ignored');
+
+      // 8) Master POST /rollover/undo E2E on exact production dirty state
+      const cRawUndo = await consMock.storage.get('family_state_v1');
+      const undoTime = new Date(nowBase + 90_000).toISOString();
+      cRawUndo.pool.gemini.remainingFraction = 0.92583;
+      cRawUndo.pool.gemini.cycleLowestRemainingFraction = 0.92583;
+      cRawUndo.pool.gemini.cycleStartRemainingFraction = 0.95436907;
+      cRawUndo.pool.gemini.cycleResetTime = rCycle1;
+      cRawUndo.pool.gemini.unattributedUsedPct = 0.064;
+      cRawUndo.members[cMasterId].buckets.gemini.attributedUsedPct = 0.132;
+      cRawUndo.members[cIdA].buckets.gemini.attributedUsedPct = 2.695;
+      cRawUndo.history.unshift({
+        id: 'hist_prod_err',
+        bucket: 'gemini',
+        reason: 'bonus_reset',
+        endedAt: undoTime,
+        previousCycleResetTime: rCycle1,
+        previousRemainingFraction: 0.94601953,
+        newCycleResetTime: rCycle1,
+        newRemainingFraction: 0.95436907,
+        unattributedUsedPct: 0,
+        members: [
+          { memberId: cMasterId, displayName: '母号管理员', role: 'master', attributedUsedPct: 1.854, arbitratedUsedPct: 0.53, freePoolUsedPct: 0, contributedToFreePoolPct: 0, giftedOutPct: 0, giftedInPct: 0, tokens: { input: 100, cacheRead: 200, output: 30, totalCostUnits: 330, turns: 1 } },
+          { memberId: cIdA, displayName: '藏云', role: 'member', attributedUsedPct: 3.985, arbitratedUsedPct: 0, freePoolUsedPct: 0, contributedToFreePoolPct: 0, giftedOutPct: 0, giftedInPct: 0, tokens: { input: 500, cacheRead: 600, output: 70, totalCostUnits: 1170, turns: 2 } },
+        ],
+      });
+      cRawUndo.anomalies.unshift({
+        id: 'anom_prod_err',
+        type: 'unattributed_drop',
+        bucket: 'gemini',
+        dropPct: 0.835,
+        timestamp: new Date(Date.parse(undoTime) + 1000).toISOString(),
+      });
+      await consMock.storage.put('family_state_v1', cRawUndo);
+
+      const undoMember = await api(consMock.url, '/api/families/fam_cons/rollover/undo', {
+        method: 'POST', token: cTokA, body: { bucket: 'gemini' },
+      });
+      assert.equal(undoMember.status, 403);
+      assert.equal(undoMember.data.code, 'MASTER_ONLY');
+
+      const undoMaster = await api(consMock.url, '/api/families/fam_cons/rollover/undo', {
+        method: 'POST', token: cMasterTok, body: { bucket: 'gemini', rescaleToActual: true },
+      });
+      assert.equal(undoMaster.status, 200);
+      assert.equal(undoMaster.data.state.poolState.gemini.cycleStartRemainingPct, 100);
+      assert.equal(undoMaster.data.undo.actualUsedPct, 7.417);
+      assert.equal(undoMaster.data.undo.afterMembersSum, 7.417);
+      assert.equal(undoMaster.data.undo.unattributedUsedPct, 0);
+      assert.equal(undoMaster.data.state.poolState.gemini.calibrationGapPct, 0);
+      assert.ok(undoMaster.data.state.anomalies.find((a) => a.id === 'anom_prod_err')?.resolvedAt);
+
+      const undoAgain = await api(consMock.url, '/api/families/fam_cons/rollover/undo', {
+        method: 'POST', token: cMasterTok, body: { bucket: 'gemini' },
+      });
+      assert.equal(undoAgain.status, 400);
+      assert.equal(undoAgain.data.code, 'NO_UNDOABLE_ROLLOVER');
+
+      // 9) PreInvocation forces immediate sync when locally cached as blocked (within 30s TTL)
+      const cRawUnblk = await consMock.storage.get('family_state_v1');
+      cRawUnblk.members[cIdA].buckets.gemini.attributedUsedPct = 0;
+      await consMock.storage.put('family_state_v1', cRawUnblk);
+      const blkDir = path.join(tmpRoot, 'blk-unblock-dir');
+      fs.mkdirSync(blkDir, { recursive: true });
+      fs.writeFileSync(path.join(blkDir, 'config.json'), JSON.stringify({
+        role: 'member', workerUrl: consMock.url, familyId: 'fam_cons', memberId: cIdA, displayName: '藏云', token: cTokA,
+      }));
+      fs.writeFileSync(path.join(blkDir, 'state.json'), JSON.stringify({
+        lastSuccessfulSyncAt: new Date().toISOString(),
+        cachedPolicy: { mode: 'shared_pool', offlinePolicy: { mode: 'grace_strict', graceMinutes: 10 } },
+        cachedMemberState: {
+          memberId: cIdA, displayName: '藏云', role: 'member', paused: false,
+          limits: { gemini: 60, thirdParty: 50 },
+          blockedBuckets: ['gemini'],
+          usage: { gemini: { usedPct: 60, personalUsedPct: 60, attributedUsedPct: 60 } },
+        },
+        cachedDecision: { allowed: false, code: 'MEMBER_LIMIT_EXCEEDED', reason: 'stale block' },
+      }));
+      const unblkHook = await runHook('PreInvocation', { conversationId: 'conv-unblk', invocationNum: 0, modelName: 'gemini-4-neon' }, blkDir);
+      assert.deepEqual(unblkHook.parsed, {}, 'Blocked member must force immediate sync even within 30s TTL and unblock');
+      const unblkState = JSON.parse(fs.readFileSync(path.join(blkDir, 'state.json'), 'utf8'));
+      assert.equal(unblkState.cachedDecision.allowed, true);
+    } finally {
+      await consMock.close();
+    }
+    logPass('7l. Strict <=1% conservation, anti-jitter ratchet, 2-frame confirmation, instant reset sync & undo rollover E2E');
 
     // 8. Syntax check Cloudflare Worker entrypoint via node --check
     for (const rel of ['cloudflare-worker/src/attribution.js', 'cloudflare-worker/src/core.js', 'cloudflare-worker/src/familyDO.js', 'cloudflare-worker/src/index.js']) {

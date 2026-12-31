@@ -200,6 +200,14 @@ export function createSyncClient(config = {}) {
         timeoutMs,
       });
     },
+    undoRollover(payload, timeoutMs = 6000) {
+      return requestJson(`${baseUrl()}/api/families/${fid()}/rollover/undo`, {
+        method: 'POST',
+        token: token(),
+        body: payload,
+        timeoutMs,
+      });
+    },
     contributeQuota(payload, timeoutMs = 6000) {
       return requestJson(`${baseUrl()}/api/families/${fid()}/contribute`, {
         method: 'POST',
