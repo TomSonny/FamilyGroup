@@ -6,10 +6,26 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { FamilyGroupController } from '../cloudflare-worker/src/core.js';
-import { createInitialFamilyState, createEmptyBucketStats, reconcileBucketSnapshot } from '../cloudflare-worker/src/attribution.js';
+import {
+  computeBucketResetWindow as computeWorkerResetWindow,
+  createInitialFamilyState,
+  createEmptyBucketStats,
+  reconcileBucketSnapshot,
+} from '../cloudflare-worker/src/attribution.js';
 import { QuotaManager } from '../src/manager.mjs';
 import { collectAgyUsage, parseAgyUsageJson } from '../src/usageCollector.mjs';
 import { encodeJoinToken, decodeJoinToken, readOutbox } from '../src/config.mjs';
+import {
+  hostMatchesBypass,
+  parseWindowsProxyServer,
+  proxyFetch,
+  resolveProxyForUrl,
+} from '../src/httpTransport.mjs';
+import {
+  collectResetNotices,
+  computeBucketResetWindow as computeLocalResetWindow,
+  evaluateLocalDecision,
+} from '../src/policyEngine.mjs';
 import { extractNewTranscriptEvents } from '../src/transcriptParser.mjs';
 import { applyHotUpdate, checkForUpdate, compareSemver } from '../src/updater.mjs';
 
@@ -1351,7 +1367,7 @@ async function main() {
         const elapsedMs = Date.now() - t0;
         assertStrictPreInvocationSchema(bhRes.parsed);
         assert.equal(bhRes.parsed.terminationBehavior, 'terminate');
-        assert.ok(elapsedMs < 4500, `Expected single-timeout PreInvocation < 4500ms, got ${elapsedMs}ms`);
+        assert.ok(elapsedMs < 8000, `Expected single-timeout PreInvocation < 8000ms, got ${elapsedMs}ms`);
       } finally {
         for (const s of openSockets) s.destroy();
         await new Promise((r) => bhServer.close(() => r()));
@@ -2043,15 +2059,15 @@ async function main() {
       assert.equal(upgradedAuth.data.memberState.legacyForceUpdateShim, undefined);
       assert.equal(upgradedAuth.data.memberState.updateRequired, false);
 
-      // Master pushes future v1.3.5 -> local v1.3.4 hook blocks with UPDATE_REQUIRED without legacy shim,
+      // Master pushes future v1.3.6 -> local v1.3.5 hook blocks with UPDATE_REQUIRED without legacy shim,
       // PreToolUse still exempts quota_hot_update and quota_open_dashboard while denying other tools
       await api(upMock.url, '/api/families/fam_up/updates/push', {
         method: 'POST', token: upMasterTok,
-        body: { minRequiredVersion: '1.3.5', forceUpdate: true, updateMessage: '未来版本' },
+        body: { minRequiredVersion: '1.3.6', forceUpdate: true, updateMessage: '未来版本' },
       });
       const futureAuth = await api(upMock.url, '/api/families/fam_up/authorize', {
         method: 'POST', token: upMemTok,
-        body: { modelName: 'gemini-4-neon', hookVersion: '1.3.4' },
+        body: { modelName: 'gemini-4-neon', hookVersion: '1.3.5' },
       });
       assert.equal(futureAuth.data.allowed, false);
       assert.equal(futureAuth.data.code, 'UPDATE_REQUIRED');
@@ -2072,7 +2088,7 @@ async function main() {
       const preUpBlock = await runHook('PreInvocation', { conversationId: 'conv-up', invocationNum: 0, modelName: 'gemini-4-neon' }, upDataDir);
       assertStrictPreInvocationSchema(preUpBlock.parsed);
       assert.equal(preUpBlock.parsed.terminationBehavior, 'terminate');
-      assert.ok(preUpBlock.parsed.injectSteps[0].errorMessage.userMessage.includes('1.3.5'));
+      assert.ok(preUpBlock.parsed.injectSteps[0].errorMessage.userMessage.includes('1.3.6'));
 
       const toolOther = await runHook('PreToolUse', { toolCall: { name: 'run_command', args: {} } }, upDataDir);
       assert.equal(toolOther.parsed.decision, 'deny');
@@ -2569,6 +2585,269 @@ async function main() {
       await calMock.close();
     }
     logPass('7j. Manual reset removal, cloud auto-calibration, reset-card reset & proactive startup sync E2E');
+
+    // 7k. Proxy transport, Free Pool vs offline timeout, contributed overflow, post-reset window, clock offset & state race
+    {
+      // 1) Proxy parser & bypass helpers
+      assert.deepEqual(parseWindowsProxyServer('127.0.0.1:7897', 'https:'), {
+        protocol: 'http:', host: '127.0.0.1', port: 7897, auth: '',
+      });
+      assert.deepEqual(parseWindowsProxyServer('http=127.0.0.1:8080;https=127.0.0.1:8443', 'https:'), {
+        protocol: 'http:', host: '127.0.0.1', port: 8443, auth: '',
+      });
+      assert.equal(parseWindowsProxyServer('socks=127.0.0.1:1080', 'https:'), null);
+      assert.equal(hostMatchesBypass('localhost', ''), true);
+      assert.equal(hostMatchesBypass('127.0.0.1', ''), true);
+      assert.equal(hostMatchesBypass('intranet', '<local>'), true);
+      assert.equal(hostMatchesBypass('api.internal.local', ''), true);
+      assert.equal(hostMatchesBypass('example.workers.dev', 'localhost;127.*;<local>'), false);
+      assert.equal(resolveProxyForUrl('http://127.0.0.1:9999/test', {
+        env: { HTTP_PROXY: 'http://127.0.0.1:7897' },
+        systemProxyOverride: { source: 'windows', server: '127.0.0.1:7897', bypass: '' },
+      }), null);
+      assert.deepEqual(resolveProxyForUrl('https://family-quota-guard-sync.example.workers.dev/healthz', {
+        env: {},
+        systemProxyOverride: { source: 'windows', server: '127.0.0.1:7897', bypass: 'localhost;<local>' },
+      }), { protocol: 'http:', host: '127.0.0.1', port: 7897, auth: '' });
+
+      // 1b) Local HTTP proxy forwarding test
+      let proxySawUrl = '';
+      const targetSrv = http.createServer((req, res) => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, path: req.url }));
+      });
+      await new Promise((r) => targetSrv.listen(0, '127.0.0.1', r));
+      const proxySrv = http.createServer((req, res) => {
+        proxySawUrl = req.url;
+        const u = new URL(req.url);
+        const fwd = http.request({ host: u.hostname, port: u.port, path: u.pathname + u.search, method: req.method }, (fres) => {
+          res.writeHead(fres.statusCode || 200, fres.headers);
+          fres.pipe(res);
+        });
+        fwd.on('error', (err) => { res.writeHead(502); res.end(err.message); });
+        req.pipe(fwd);
+      });
+      await new Promise((r) => proxySrv.listen(0, '127.0.0.1', r));
+      try {
+        const tPort = targetSrv.address().port;
+        const pPort = proxySrv.address().port;
+        const pres = await proxyFetch(`http://127.0.0.1:${tPort}/hello`, {
+          proxyUrl: `http://127.0.0.1:${pPort}`,
+          timeoutMs: 4000,
+        });
+        assert.equal(pres.ok, true);
+        const pjson = await pres.json();
+        assert.equal(pjson.path, '/hello');
+        assert.equal(proxySawUrl, `http://127.0.0.1:${tPort}/hello`);
+      } finally {
+        await new Promise((r) => proxySrv.close(() => r()));
+        await new Promise((r) => targetSrv.close(() => r()));
+      }
+
+      // 2) Offline grace expired (44 min ago) STILL ALLOWS open reset-window Free Pool, blocks non-free-pool bucket
+      const baseNow = Date.now();
+      const fpSoonIso = new Date(baseNow + 20 * 60_000).toISOString();
+      const fpFarIso = new Date(baseNow + 2 * 86400_000).toISOString();
+      const memberCfg = {
+        role: 'member',
+        workerUrl: 'https://example.workers.dev',
+        familyId: 'fam_k',
+        memberId: 'mem_k',
+        displayName: '藏云',
+        token: 'tok_k',
+      };
+      const baseOffState = {
+        lastSuccessfulSyncAt: new Date(baseNow - 44 * 60_000).toISOString(),
+        lastSyncError: '无法连接同步服务: The operation was aborted due to timeout',
+        authRevoked: false,
+        serverClockOffsetMs: 0,
+        cachedPolicy: {
+          mode: 'shared_pool',
+          reserveFloorPct: { gemini: 0, thirdParty: 0 },
+          offlinePolicy: { mode: 'grace_strict', graceMinutes: 10 },
+          resetReleasePolicy: {
+            noticeHoursBeforeReset: 4,
+            freePoolEnabled: true,
+            freePoolHoursBeforeReset: 4,
+            freePoolIncludeReserveFloor: true,
+            freePoolAllowZeroCapMembers: true,
+          },
+          updatePolicy: { minRequiredVersion: null, forceUpdate: false },
+        },
+        cachedPoolState: {
+          gemini: {
+            remainingPct: 39.2,
+            cycleResetTime: fpSoonIso,
+            lastSnapshotAt: new Date(baseNow - 5 * 60_000).toISOString(),
+            pctPerCostUnit: 1e-7,
+            calibratedSamples: 10,
+            freePool: { enabled: true, active: true, resetWindowActive: true, contributedRawRemainingPct: 0 },
+          },
+          thirdParty: {
+            remainingPct: 53.1,
+            cycleResetTime: fpFarIso,
+            lastSnapshotAt: new Date(baseNow - 5 * 60_000).toISOString(),
+            pctPerCostUnit: 1e-7,
+            calibratedSamples: 10,
+            freePool: { enabled: true, active: false, resetWindowActive: false, contributedRawRemainingPct: 0 },
+          },
+        },
+        cachedMemberState: {
+          memberId: 'mem_k',
+          displayName: '藏云',
+          paused: false,
+          limits: { gemini: 60, thirdParty: 50 },
+          effectiveLimits: { gemini: 60, thirdParty: 50 },
+          usage: {
+            gemini: { usedPct: 59.6, personalUsedPct: 58.1, freePoolUsedPct: 1.5 },
+            thirdParty: { usedPct: 46.8, personalUsedPct: 46.8, freePoolUsedPct: 0 },
+          },
+        },
+        localOfflinePending: { gemini: { costUnits: 0, tokens: 0 }, thirdParty: { costUnits: 0, tokens: 0 } },
+      };
+
+      const decG = evaluateLocalDecision({ config: memberCfg, state: baseOffState, modelName: 'gemini-4-neon', nowMs: baseNow, isOffline: true });
+      assert.equal(decG.allowed, true, 'Open reset-window Free Pool must stay allowed even after offline grace expires');
+      assert.equal(decG.code, 'OK_FREE_POOL');
+      const decT = evaluateLocalDecision({ config: memberCfg, state: baseOffState, modelName: 'claude-opus-5.5', nowMs: baseNow, isOffline: true });
+      assert.equal(decT.allowed, false, 'Non-free-pool bucket must stay blocked when offline grace expires');
+      assert.equal(decT.code, 'OFFLINE_GRACE_EXPIRED');
+      const decEmpty = evaluateLocalDecision({ config: memberCfg, state: baseOffState, modelName: '', nowMs: baseNow, isOffline: true });
+      assert.equal(decEmpty.allowed, false);
+      assert.ok(decEmpty.reason.includes('共享自由额度池开放期'));
+
+      // Paused member & revoked member & 0% cap (when disallowed) MUST remain blocked even in free pool
+      const pausedState = structuredClone(baseOffState);
+      pausedState.cachedMemberState.paused = true;
+      assert.equal(evaluateLocalDecision({ config: memberCfg, state: pausedState, modelName: 'gemini-4-neon', nowMs: baseNow, isOffline: true }).code, 'MEMBER_PAUSED');
+      const revokedState = structuredClone(baseOffState);
+      revokedState.authRevoked = true;
+      assert.equal(evaluateLocalDecision({ config: memberCfg, state: revokedState, modelName: 'gemini-4-neon', nowMs: baseNow, isOffline: true }).code, 'MEMBER_REVOKED');
+      const zeroCapState = structuredClone(baseOffState);
+      zeroCapState.cachedPolicy.resetReleasePolicy.freePoolAllowZeroCapMembers = false;
+      zeroCapState.cachedMemberState.limits.gemini = 0;
+      zeroCapState.cachedMemberState.effectiveLimits.gemini = 0;
+      assert.equal(evaluateLocalDecision({ config: memberCfg, state: zeroCapState, modelName: 'gemini-4-neon', nowMs: baseNow, isOffline: true }).code, 'BUCKET_FORBIDDEN');
+
+      // 3) Contributed free pool pendingOverflow fix with historical overshoot (basePersonal 14 > limit 10, contrib 2%, pending 0)
+      const contribState = structuredClone(baseOffState);
+      contribState.lastSuccessfulSyncAt = new Date(baseNow).toISOString();
+      contribState.lastSyncError = null;
+      contribState.cachedPoolState.thirdParty.freePool = {
+        enabled: true, active: true, resetWindowActive: false, contributedActive: true, contributedRawRemainingPct: 2,
+      };
+      contribState.cachedMemberState.limits.thirdParty = 10;
+      contribState.cachedMemberState.effectiveLimits.thirdParty = 10;
+      contribState.cachedMemberState.usage.thirdParty = { usedPct: 14, personalUsedPct: 14, freePoolUsedPct: 0 };
+      const decContrib = evaluateLocalDecision({ config: memberCfg, state: contribState, modelName: 'claude-opus-5.5', nowMs: baseNow, isOffline: false });
+      assert.equal(decContrib.allowed, true, 'Historical overshoot must NOT eat newly contributed free pool allowance');
+      assert.equal(decContrib.code, 'OK_FREE_POOL');
+      assert.equal(decContrib.freePoolSource, 'contributed');
+      assert.equal(decContrib.freePoolRemainingPct, 2);
+
+      // 4) Post-reset boundary (msUntilReset <= 0, awaiting post-reset snapshot) stays active without expired notice
+      const pastResetIso = new Date(baseNow - 10 * 60_000).toISOString();
+      const staleSnapIso = new Date(baseNow - 20 * 60_000).toISOString();
+      const freshSnapIso = new Date(baseNow - 2 * 60_000).toISOString();
+      const localWinAwaiting = computeLocalResetWindow(
+        { remainingPct: 0, cycleResetTime: pastResetIso, lastSnapshotAt: staleSnapIso },
+        baseOffState.cachedPolicy,
+        'gemini',
+        baseNow
+      );
+      assert.equal(localWinAwaiting.awaitingPostResetRollover, true);
+      assert.equal(localWinAwaiting.freePoolActive, true);
+      assert.equal(localWinAwaiting.freePoolRemainingPct, 100);
+      assert.equal(localWinAwaiting.noticeActive, false, 'Expired reset window must not emit countdown notice');
+      const localWinRolled = computeLocalResetWindow(
+        { remainingPct: 100, cycleResetTime: pastResetIso, lastSnapshotAt: freshSnapIso },
+        baseOffState.cachedPolicy,
+        'gemini',
+        baseNow
+      );
+      assert.equal(localWinRolled.awaitingPostResetRollover, false);
+      assert.equal(localWinRolled.freePoolActive, false);
+      const workerWinAwaiting = computeWorkerResetWindow(
+        { remainingFraction: 0, cycleResetTime: pastResetIso, lastSnapshotAt: staleSnapIso },
+        baseOffState.cachedPolicy,
+        'gemini',
+        baseNow
+      );
+      assert.equal(workerWinAwaiting.awaitingPostResetRollover, true);
+      assert.equal(workerWinAwaiting.freePoolActive, true);
+      assert.equal(workerWinAwaiting.noticeActive, false);
+
+      // 5) Clock skew compensation via serverClockOffsetMs
+      const skewedState = structuredClone(baseOffState);
+      skewedState.lastSuccessfulSyncAt = new Date(baseNow).toISOString();
+      skewedState.lastSyncError = null;
+      skewedState.cachedPoolState.gemini.cycleResetTime = new Date(baseNow + 5 * 3600_000).toISOString();
+      skewedState.serverClockOffsetMs = 2 * 3600_000; // server is 2h ahead -> only 3h left until reset (inside 4h window!)
+      skewedState.cachedMemberState.usage.gemini = { usedPct: 60, personalUsedPct: 60, freePoolUsedPct: 0 };
+      const decSkew = evaluateLocalDecision({ config: memberCfg, state: skewedState, modelName: 'gemini-4-neon', nowMs: baseNow, isOffline: false });
+      assert.equal(decSkew.allowed, true, 'Clock skew offset must align Free Pool window with server time');
+      assert.equal(decSkew.code, 'OK_FREE_POOL');
+      const noticesSkew = collectResetNotices({ state: skewedState, nowMs: baseNow });
+      assert.equal(noticesSkew.length, 1);
+
+      // 6) QuotaManager.syncNow concurrency safety + member AGY_CLI_NOT_FOUND handling
+      const kMock = await startMockWorkerServer();
+      try {
+        const kFar = new Date(baseNow + 5 * 86400_000).toISOString();
+        const kInit = await api(kMock.url, '/api/families/init', {
+          method: 'POST',
+          body: {
+            familyId: 'fam_k_sync',
+            mode: 'shared_pool',
+            snapshot: { gemini: { weeklyRemainingFraction: 0.8, weeklyResetTime: kFar } },
+          },
+        });
+        const kInv = await api(kMock.url, '/api/families/fam_k_sync/invites', {
+          method: 'POST',
+          token: kInit.data.masterToken,
+          body: { geminiWeeklyLimitPct: 50, thirdPartyWeeklyLimitPct: 50, maxUses: 1 },
+        });
+        const kJoin = await api(kMock.url, '/api/families/fam_k_sync/join', {
+          method: 'POST',
+          body: { inviteCode: kInv.data.invite.code, displayName: '成员K' },
+        });
+        const kDir = path.join(tmpRoot, 'k-member-dir');
+        fs.mkdirSync(kDir, { recursive: true });
+        fs.writeFileSync(path.join(kDir, 'config.json'), JSON.stringify({
+          role: 'member',
+          workerUrl: kMock.url,
+          familyId: 'fam_k_sync',
+          memberId: kJoin.data.memberId,
+          displayName: '成员K',
+          token: kJoin.data.memberToken,
+        }));
+        const kStatePath = path.join(kDir, 'state.json');
+        fs.writeFileSync(kStatePath, JSON.stringify({
+          cachedPolicy: { mode: 'shared_pool' },
+          transcriptCursors: {},
+        }));
+        const kMgr = new QuotaManager(kDir, {
+          collectUsageFn: async () => {
+            // Simulate Hook updating transcriptCursors while slow sync/collection is in flight
+            const cur = JSON.parse(fs.readFileSync(kStatePath, 'utf8'));
+            cur.transcriptCursors['conv-race'] = { lastStepIndex: 42, updatedAt: new Date().toISOString() };
+            fs.writeFileSync(kStatePath, JSON.stringify(cur));
+            const enoent = new Error('spawn agy.exe ENOENT');
+            enoent.code = 'AGY_CLI_NOT_FOUND';
+            throw enoent;
+          },
+        });
+        const kRes = await kMgr.syncNow({ collectUsage: true });
+        assert.equal(kRes.lastSyncResult.ok, true);
+        assert.equal(kRes.lastSyncResult.usageCliMissing, true, 'Missing agy CLI on shared_pool member must report usageCliMissing');
+        assert.equal(kRes.lastSyncResult.usageError, null, 'Missing agy CLI on shared_pool member must not trigger usageError');
+        const savedAfter = JSON.parse(fs.readFileSync(kStatePath, 'utf8'));
+        assert.equal(savedAfter.transcriptCursors['conv-race']?.lastStepIndex, 42, 'Concurrent state.json writes must not be overwritten by syncNow');
+      } finally {
+        await kMock.close();
+      }
+    }
+    logPass('7k. Proxy transport, Free Pool vs offline timeout, contributed overflow, post-reset window, clock offset & state race');
 
     // 8. Syntax check Cloudflare Worker entrypoint via node --check
     for (const rel of ['cloudflare-worker/src/attribution.js', 'cloudflare-worker/src/core.js', 'cloudflare-worker/src/familyDO.js', 'cloudflare-worker/src/index.js']) {

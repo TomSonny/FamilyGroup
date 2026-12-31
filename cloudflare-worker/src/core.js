@@ -109,14 +109,14 @@ function sanitizeUpdatePolicyPatch(currentPolicy, patch, callerName, nowIso) {
     } else {
       const normalized = normalizeSemver(patch.minRequiredVersion);
       if (!normalized) {
-        return { ok: false, error: 'minRequiredVersion 必须为有效的三段版本号（如 1.3.4）。', code: 'INVALID_VERSION' };
+        return { ok: false, error: 'minRequiredVersion 必须为有效的三段版本号（如 1.3.5）。', code: 'INVALID_VERSION' };
       }
       minRequiredVersion = normalized;
     }
   }
   const forceUpdate = patch.forceUpdate === undefined ? base.forceUpdate : Boolean(patch.forceUpdate);
   if (forceUpdate && !minRequiredVersion) {
-    return { ok: false, error: '开启强制更新时必须指定最低版本号（如 1.3.4）。', code: 'MISSING_MIN_VERSION' };
+    return { ok: false, error: '开启强制更新时必须指定最低版本号（如 1.3.5）。', code: 'MISSING_MIN_VERSION' };
   }
   const updateMessage = patch.updateMessage === undefined
     ? base.updateMessage
@@ -555,7 +555,7 @@ export class FamilyGroupController {
     const pathname = url.pathname.replace(/\/+$/, '') || '/';
 
     if (method === 'GET' && pathname === '/healthz') {
-      return jsonResponse({ ok: true, service: 'family-quota-guard-sync', version: '1.3.4' });
+      return jsonResponse({ ok: true, service: 'family-quota-guard-sync', version: '1.3.5' });
     }
 
     // POST /api/families/init
@@ -1521,7 +1521,7 @@ export class FamilyGroupController {
       if (latest.ok && latest.remoteVersion) {
         minRequiredVersion = latest.remoteVersion;
       } else if (!minRequiredVersion) {
-        minRequiredVersion = normalizeSemver(caller.clientVersion) || '1.3.4';
+        minRequiredVersion = normalizeSemver(caller.clientVersion) || '1.3.5';
       }
     }
 

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { compareSemver, loadConfig, loadState, normalizeWorkerUrl, PLUGIN_ROOT, saveState } from './config.mjs';
+import { proxyFetch } from './httpTransport.mjs';
 
 export { compareSemver };
 
@@ -56,9 +57,9 @@ function readDepsJson(dir) {
 async function fetchRemoteManifest(repoSlug, branch, timeoutMs, { minExpectedVersion = null } = {}) {
   const rawUrl = `https://raw.githubusercontent.com/${repoSlug}/${encodeURIComponent(branch)}/plugin.json?t=${Date.now()}`;
   try {
-    const res = await fetch(rawUrl, {
+    const res = await proxyFetch(rawUrl, {
       headers: { 'cache-control': 'no-cache', 'user-agent': 'family-quota-guard-updater' },
-      signal: AbortSignal.timeout(timeoutMs),
+      timeoutMs,
     });
     if (res.ok) {
       const parsed = await res.json();
@@ -72,12 +73,12 @@ async function fetchRemoteManifest(repoSlug, branch, timeoutMs, { minExpectedVer
   }
 
   const apiUrl = `https://api.github.com/repos/${repoSlug}/contents/plugin.json?ref=${encodeURIComponent(branch)}`;
-  const res = await fetch(apiUrl, {
+  const res = await proxyFetch(apiUrl, {
     headers: {
       accept: 'application/vnd.github.raw+json',
       'user-agent': 'family-quota-guard-updater',
     },
-    signal: AbortSignal.timeout(timeoutMs),
+    timeoutMs,
   });
   if (!res.ok) {
     if (res.status === 404) {
@@ -93,12 +94,12 @@ async function fetchRemoteManifest(repoSlug, branch, timeoutMs, { minExpectedVer
 async function fetchLatestCommitInfo(repoSlug, branch) {
   try {
     const apiUrl = `https://api.github.com/repos/${repoSlug}/commits/${encodeURIComponent(branch)}`;
-    const res = await fetch(apiUrl, {
+    const res = await proxyFetch(apiUrl, {
       headers: {
         accept: 'application/vnd.github+json',
         'user-agent': 'family-quota-guard-updater',
       },
-      signal: AbortSignal.timeout(4000),
+      timeoutMs: 4000,
     });
     if (!res.ok) return null;
     const data = await res.json();
@@ -151,12 +152,12 @@ export async function checkForUpdate({
   if (relay && !repo) {
     try {
       const relayUrl = `${relay.workerUrl}/api/families/${encodeURIComponent(relay.familyId)}/updates/latest`;
-      const res = await fetch(relayUrl, {
+      const res = await proxyFetch(relayUrl, {
         headers: {
           authorization: `Bearer ${relay.token}`,
           accept: 'application/json',
         },
-        signal: AbortSignal.timeout(timeoutMs),
+        timeoutMs,
       });
       if (res.ok) {
         const data = await res.json();
@@ -352,9 +353,9 @@ export async function applyHotUpdate({
         let lastErrMsg = '';
         for (const cand of candidates) {
           try {
-            const res = await fetch(cand.url, {
+            const res = await proxyFetch(cand.url, {
               headers: cand.headers,
-              signal: AbortSignal.timeout(45_000),
+              timeoutMs: 45_000,
             });
             if (res.ok) {
               downloadedBuf = Buffer.from(await res.arrayBuffer());

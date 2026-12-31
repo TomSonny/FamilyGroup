@@ -1,4 +1,5 @@
 import { getCurrentPluginVersion, normalizeWorkerUrl } from './config.mjs';
+import { proxyFetch } from './httpTransport.mjs';
 
 export class SyncHttpError extends Error {
   constructor(message, { status = 0, code = 'NETWORK_ERROR', authError = false, reachable = false } = {}) {
@@ -11,7 +12,11 @@ export class SyncHttpError extends Error {
   }
 }
 
-async function requestJson(url, { method = 'GET', token = '', body, timeoutMs = 6000 } = {}) {
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function requestJson(url, { method = 'GET', token = '', body, timeoutMs = 6000, retries = 0 } = {}) {
   const headers = {
     accept: 'application/json',
     'x-fqg-client-version': getCurrentPluginVersion(),
@@ -25,43 +30,56 @@ async function requestJson(url, { method = 'GET', token = '', body, timeoutMs = 
     encodedBody = JSON.stringify(body);
   }
 
-  let res;
-  try {
-    res = await fetch(url, {
-      method,
-      headers,
-      body: encodedBody,
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-  } catch (err) {
-    throw new SyncHttpError(`无法连接同步服务: ${err?.message || String(err)}`, {
-      status: 0,
-      code: 'NETWORK_UNREACHABLE',
-      authError: false,
-      reachable: false,
-    });
-  }
+  const maxAttempts = Math.max(1, 1 + Math.max(0, Number(retries) || 0));
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    let res;
+    try {
+      res = await proxyFetch(url, {
+        method,
+        headers,
+        body: encodedBody,
+        timeoutMs,
+      });
+    } catch (err) {
+      const netErr = new SyncHttpError(`无法连接同步服务: ${err?.message || String(err)}`, {
+        status: 0,
+        code: 'NETWORK_UNREACHABLE',
+        authError: false,
+        reachable: false,
+      });
+      if (attempt < maxAttempts) {
+        await sleep(250);
+        continue;
+      }
+      throw netErr;
+    }
 
-  let data = null;
-  try {
-    data = await res.json();
-  } catch {
-    data = null;
-  }
+    let data = null;
+    try {
+      data = await res.json();
+    } catch {
+      data = null;
+    }
 
-  if (!res.ok) {
-    const code = data?.code || `HTTP_${res.status}`;
-    const msg = data?.error || `同步服务返回 HTTP ${res.status}`;
-    const authError = res.status === 401 || (res.status === 403 && ['MEMBER_REVOKED', 'UNAUTHORIZED', 'INVITE_REVOKED'].includes(code));
-    throw new SyncHttpError(msg, {
-      status: res.status,
-      code,
-      authError,
-      reachable: res.status < 500,
-    });
-  }
+    if (!res.ok) {
+      const code = data?.code || `HTTP_${res.status}`;
+      const msg = data?.error || `同步服务返回 HTTP ${res.status}`;
+      const authError = res.status === 401 || (res.status === 403 && ['MEMBER_REVOKED', 'UNAUTHORIZED', 'INVITE_REVOKED'].includes(code));
+      const httpErr = new SyncHttpError(msg, {
+        status: res.status,
+        code,
+        authError,
+        reachable: res.status < 500,
+      });
+      if (attempt < maxAttempts && res.status >= 500) {
+        await sleep(250);
+        continue;
+      }
+      throw httpErr;
+    }
 
-  return data || { ok: true };
+    return data || { ok: true };
+  }
 }
 
 export function createSyncClient(config = {}) {
@@ -87,35 +105,39 @@ export function createSyncClient(config = {}) {
         timeoutMs,
       });
     },
-    getState(timeoutMs = 6000) {
+    getState(timeoutMs = 6000, opts = {}) {
       return requestJson(`${baseUrl()}/api/families/${fid()}/state`, {
         method: 'GET',
         token: token(),
         timeoutMs,
+        retries: opts?.retries || 0,
       });
     },
-    authorize(payload, timeoutMs = 2500) {
+    authorize(payload, timeoutMs = 2500, opts = {}) {
       return requestJson(`${baseUrl()}/api/families/${fid()}/authorize`, {
         method: 'POST',
         token: token(),
         body: payload,
         timeoutMs,
+        retries: opts?.retries || 0,
       });
     },
-    report(payload, timeoutMs = 4000) {
+    report(payload, timeoutMs = 4000, opts = {}) {
       return requestJson(`${baseUrl()}/api/families/${fid()}/report`, {
         method: 'POST',
         token: token(),
         body: payload,
         timeoutMs,
+        retries: opts?.retries || 0,
       });
     },
-    heartbeat(payload = {}, timeoutMs = 3000) {
+    heartbeat(payload = {}, timeoutMs = 3000, opts = {}) {
       return requestJson(`${baseUrl()}/api/families/${fid()}/heartbeat`, {
         method: 'POST',
         token: token(),
         body: payload,
         timeoutMs,
+        retries: opts?.retries || 0,
       });
     },
     createInvite(payload, timeoutMs = 6000) {
@@ -194,11 +216,12 @@ export function createSyncClient(config = {}) {
         timeoutMs,
       });
     },
-    getAudit(timeoutMs = 6000) {
+    getAudit(timeoutMs = 6000, opts = {}) {
       return requestJson(`${baseUrl()}/api/families/${fid()}/audit`, {
         method: 'GET',
         token: token(),
         timeoutMs,
+        retries: opts?.retries || 0,
       });
     },
   };

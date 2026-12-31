@@ -17,6 +17,7 @@ import {
 import {
   computeBucketResetWindow,
   evaluateLocalDecision,
+  getEffectiveNowMs,
   normalizeResetReleasePolicy,
   normalizeUpdatePolicy,
 } from './policyEngine.mjs';
@@ -24,8 +25,29 @@ import { createSyncClient, SyncHttpError } from './syncClient.mjs';
 import { applyHotUpdate, checkForUpdate, UPDATE_CHECK_INTERVAL_MS } from './updater.mjs';
 import { collectAgyUsage, triggerBackgroundRefresh } from './usageCollector.mjs';
 
+function subtractConfirmedPending(state, events, confirmedSet) {
+  for (const evt of events) {
+    if (!evt?.turnId || !confirmedSet.has(evt.turnId)) continue;
+    const b = evt.bucket === 'thirdParty' ? 'thirdParty' : 'gemini';
+    if (!state.localOfflinePending) {
+      state.localOfflinePending = {
+        gemini: { costUnits: 0, tokens: 0 },
+        thirdParty: { costUnits: 0, tokens: 0 },
+      };
+    }
+    const cur = state.localOfflinePending[b];
+    cur.costUnits = Math.max(0, (cur.costUnits || 0) - (Number(evt.costUnits) || 0));
+    cur.tokens = Math.max(0, (cur.tokens || 0) - (Number(evt.inputTokens || 0) + Number(evt.outputTokens || 0)));
+  }
+}
+
 export function applyServerStateSnapshot(state, serverData) {
-  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const srvMs = serverData?.serverTime ? Date.parse(serverData.serverTime) : NaN;
+  if (Number.isFinite(srvMs)) {
+    state.serverClockOffsetMs = srvMs - nowMs;
+  }
   const prevPool = state.cachedPoolState || {};
   const incomingPool = serverData.poolState || {};
   const reportedRollovers = Array.isArray(serverData.rollovers) ? serverData.rollovers : [];
@@ -208,11 +230,12 @@ export class QuotaManager {
     };
     let poolState = null;
     if (state.cachedPoolState) {
+      const effectiveNowMs = getEffectiveNowMs(state, nowMs);
       poolState = {};
       for (const b of ['gemini', 'thirdParty']) {
         const p = state.cachedPoolState[b];
         if (!p) continue;
-        const win = computeBucketResetWindow(p, policy || {}, b, nowMs);
+        const win = computeBucketResetWindow(p, policy || {}, b, effectiveNowMs);
         const prevFree = p.freePool || {};
         const poolRemPct = typeof p.remainingPct === 'number' && Number.isFinite(p.remainingPct)
           ? p.remainingPct
@@ -373,9 +396,9 @@ export class QuotaManager {
 
   async _runSyncNow({ collectUsage = true, fromHook = false } = {}) {
     const config = loadConfig(this.dataDir);
-    const state = loadState(this.dataDir);
     let snapshot = null;
     let usageError = null;
+    let usageCliMissing = false;
     let syncError = null;
     let rollovers = [];
     let rolloverDetails = [];
@@ -384,11 +407,16 @@ export class QuotaManager {
       if (collectUsage !== false) {
         try {
           snapshot = await this.collectUsageFn();
-          state.usageSnapshot = snapshot;
-          state.lastUsageSnapshotAt = snapshot.capturedAt;
-          saveState(this.dataDir, state);
+          const latest = loadState(this.dataDir);
+          latest.usageSnapshot = snapshot;
+          latest.lastUsageSnapshotAt = snapshot.capturedAt;
+          saveState(this.dataDir, latest);
         } catch (err) {
-          usageError = err.message;
+          if (err?.code === 'AGY_CLI_NOT_FOUND') {
+            usageCliMissing = true;
+          } else {
+            usageError = err.message;
+          }
         }
       }
       return {
@@ -396,6 +424,7 @@ export class QuotaManager {
         lastSyncResult: {
           ok: !usageError,
           usageCollected: Boolean(snapshot),
+          usageCliMissing,
           usageError,
           syncError: null,
           rollovers,
@@ -405,68 +434,85 @@ export class QuotaManager {
       };
     }
 
+    const preState = loadState(this.dataDir);
     if (collectUsage !== false) {
       try {
         snapshot = await this.collectUsageFn();
-        state.usageSnapshot = snapshot;
-        state.lastUsageSnapshotAt = snapshot.capturedAt;
       } catch (err) {
-        usageError = err.message;
+        if (
+          err?.code === 'AGY_CLI_NOT_FOUND' &&
+          config.role === 'member' &&
+          (preState.cachedPolicy?.mode || 'shared_pool') === 'shared_pool'
+        ) {
+          usageCliMissing = true;
+        } else {
+          usageError = err.message;
+        }
       }
     }
 
     const outbox = readOutbox(this.dataDir, 200);
     const client = createSyncClient(config);
-    state.lastSyncAttemptAt = new Date().toISOString();
+    const attemptAt = new Date().toISOString();
 
     try {
+      let rep = null;
       if (outbox.length > 0 || snapshot) {
-        const rep = await client.report({
+        rep = await client.report({
           events: outbox,
           snapshot,
           fromHook,
           clientVersion: getCurrentPluginVersion(),
-        }, 10000);
+        }, 12000, { retries: 1 });
 
         if (Array.isArray(rep.rollovers)) rollovers = rep.rollovers;
         if (Array.isArray(rep.rolloverDetails)) rolloverDetails = rep.rolloverDetails;
+      }
 
+      const full = await client.getState(10000, { retries: 1 });
+
+      const latest = loadState(this.dataDir);
+      latest.lastSyncAttemptAt = attemptAt;
+      if (snapshot) {
+        latest.usageSnapshot = snapshot;
+        latest.lastUsageSnapshotAt = snapshot.capturedAt;
+      }
+      if (rep) {
         const confirmed = new Set([...(rep.acceptedTurnIds || []), ...(rep.duplicateTurnIds || [])]);
         if (confirmed.size > 0) {
           pruneOutboxByTurnIds(this.dataDir, confirmed);
+          subtractConfirmedPending(latest, outbox, confirmed);
         }
-        if (readOutbox(this.dataDir, 1).length === 0) {
-          state.localOfflinePending = {
-            gemini: { costUnits: 0, tokens: 0 },
-            thirdParty: { costUnits: 0, tokens: 0 },
-          };
-        }
-        applyServerStateSnapshot(state, rep);
+        applyServerStateSnapshot(latest, rep);
       }
-
-      const full = await client.getState(8000);
-      applyServerStateSnapshot(state, full);
+      applyServerStateSnapshot(latest, full);
       if (readOutbox(this.dataDir, 1).length === 0) {
-        state.localOfflinePending = {
+        latest.localOfflinePending = {
           gemini: { costUnits: 0, tokens: 0 },
           thirdParty: { costUnits: 0, tokens: 0 },
         };
       }
-      state.cachedDecision = evaluateLocalDecision({
+      latest.cachedDecision = evaluateLocalDecision({
         config,
-        state,
+        state: latest,
         nowMs: Date.now(),
         isOffline: false,
         pluginVersion: getCurrentPluginVersion(),
       });
-      saveState(this.dataDir, state);
+      saveState(this.dataDir, latest);
     } catch (err) {
       syncError = err.message;
-      state.lastSyncError = syncError;
-      if (err instanceof SyncHttpError && err.authError) {
-        state.authRevoked = true;
+      const latest = loadState(this.dataDir);
+      latest.lastSyncAttemptAt = attemptAt;
+      if (snapshot) {
+        latest.usageSnapshot = snapshot;
+        latest.lastUsageSnapshotAt = snapshot.capturedAt;
       }
-      saveState(this.dataDir, state);
+      latest.lastSyncError = syncError;
+      if (err instanceof SyncHttpError && err.authError) {
+        latest.authRevoked = true;
+      }
+      saveState(this.dataDir, latest);
       if (err instanceof SyncHttpError && err.authError) {
         throw err;
       }
@@ -477,6 +523,7 @@ export class QuotaManager {
       lastSyncResult: {
         ok: !syncError,
         usageCollected: Boolean(snapshot),
+        usageCliMissing,
         usageError,
         syncError,
         rollovers,
@@ -835,7 +882,7 @@ export class QuotaManager {
     return { result, status };
   }
 
-  async pullCloudState({ triggerAsyncCalibration = false, timeoutMs = 5000 } = {}) {
+  async pullCloudState({ triggerAsyncCalibration = false, timeoutMs = 8000 } = {}) {
     if (this._pullInFlight) {
       return this._pullInFlight;
     }
@@ -847,63 +894,66 @@ export class QuotaManager {
     }
   }
 
-  async _runPullCloudState({ triggerAsyncCalibration = false, timeoutMs = 5000 } = {}) {
+  async _runPullCloudState({ triggerAsyncCalibration = false, timeoutMs = 8000 } = {}) {
     const config = loadConfig(this.dataDir);
     if (config.role === 'unconfigured' || !config.workerUrl || !config.token) {
       return this.getLocalStatus();
     }
-    const state = loadState(this.dataDir);
     const client = createSyncClient(config);
     const outbox = readOutbox(this.dataDir, 100);
-    state.lastSyncAttemptAt = new Date().toISOString();
+    const attemptAt = new Date().toISOString();
 
     let authFailed = false;
     try {
+      let rep = null;
       if (outbox.length > 0) {
-        const rep = await client.report({
+        rep = await client.report({
           events: outbox,
           fromHook: false,
           clientVersion: getCurrentPluginVersion(),
-        }, timeoutMs);
+        }, timeoutMs, { retries: 1 });
+      }
+
+      const full = (outbox.length === 0 || config.role === 'master')
+        ? await client.getState(timeoutMs, { retries: 1 })
+        : null;
+
+      const latest = loadState(this.dataDir);
+      latest.lastSyncAttemptAt = attemptAt;
+      if (rep) {
         const confirmed = new Set([...(rep.acceptedTurnIds || []), ...(rep.duplicateTurnIds || [])]);
         if (confirmed.size > 0) {
           pruneOutboxByTurnIds(this.dataDir, confirmed);
+          subtractConfirmedPending(latest, outbox, confirmed);
         }
-        if (readOutbox(this.dataDir, 1).length === 0) {
-          state.localOfflinePending = {
-            gemini: { costUnits: 0, tokens: 0 },
-            thirdParty: { costUnits: 0, tokens: 0 },
-          };
-        }
-        applyServerStateSnapshot(state, rep);
+        applyServerStateSnapshot(latest, rep);
       }
-
-      if (outbox.length === 0 || config.role === 'master') {
-        const full = await client.getState(timeoutMs);
-        applyServerStateSnapshot(state, full);
+      if (full) {
+        applyServerStateSnapshot(latest, full);
       }
-
       if (readOutbox(this.dataDir, 1).length === 0) {
-        state.localOfflinePending = {
+        latest.localOfflinePending = {
           gemini: { costUnits: 0, tokens: 0 },
           thirdParty: { costUnits: 0, tokens: 0 },
         };
       }
-      state.cachedDecision = evaluateLocalDecision({
+      latest.cachedDecision = evaluateLocalDecision({
         config,
-        state,
+        state: latest,
         nowMs: Date.now(),
         isOffline: false,
         pluginVersion: getCurrentPluginVersion(),
       });
-      saveState(this.dataDir, state);
+      saveState(this.dataDir, latest);
     } catch (err) {
-      state.lastSyncError = err.message;
+      const latest = loadState(this.dataDir);
+      latest.lastSyncAttemptAt = attemptAt;
+      latest.lastSyncError = err.message;
       if (err instanceof SyncHttpError && err.authError) {
-        state.authRevoked = true;
+        latest.authRevoked = true;
         authFailed = true;
       }
-      saveState(this.dataDir, state);
+      saveState(this.dataDir, latest);
       if (authFailed) {
         throw err;
       }

@@ -33,19 +33,16 @@ async function run() {
     return;
   }
 
-  const state = loadState(dataDir);
   let snapshot = null;
   try {
     snapshot = await collectAgyUsage({ timeoutMs: 22000 });
-    state.usageSnapshot = snapshot;
-    state.lastUsageSnapshotAt = snapshot.capturedAt;
   } catch (err) {
     appendHookLog(dataDir, `refresh-worker agy usage error: ${err?.message || String(err)}`);
   }
 
   const outbox = readOutbox(dataDir, 200);
   const client = createSyncClient(config);
-  state.lastSyncAttemptAt = new Date().toISOString();
+  const attemptAt = new Date().toISOString();
 
   try {
     if (outbox.length > 0 || snapshot) {
@@ -54,53 +51,74 @@ async function run() {
         snapshot,
         fromHook: true,
         clientVersion: getCurrentPluginVersion(),
-      }, 6000);
+      }, 10000, { retries: 1 });
 
+      const full = config.role === 'master'
+        ? await client.getState(8000, { retries: 1 })
+        : null;
+
+      const latestState = loadState(dataDir);
+      latestState.lastSyncAttemptAt = attemptAt;
+      if (snapshot) {
+        latestState.usageSnapshot = snapshot;
+        latestState.lastUsageSnapshotAt = snapshot.capturedAt;
+      }
       const confirmed = new Set([...(rep.acceptedTurnIds || []), ...(rep.duplicateTurnIds || [])]);
       if (confirmed.size > 0) {
         pruneOutboxByTurnIds(dataDir, confirmed);
-        subtractConfirmedPending(state, outbox, confirmed);
+        subtractConfirmedPending(latestState, outbox, confirmed);
       }
       if (readOutbox(dataDir, 1).length === 0) {
-        state.localOfflinePending = {
+        latestState.localOfflinePending = {
           gemini: { costUnits: 0, tokens: 0 },
           thirdParty: { costUnits: 0, tokens: 0 },
         };
       }
-      applyServerStateSnapshot(state, rep);
-      if (config.role === 'master') {
-        const full = await client.getState(5000);
-        applyServerStateSnapshot(state, full);
+      applyServerStateSnapshot(latestState, rep);
+      if (full) {
+        applyServerStateSnapshot(latestState, full);
       }
-      state.cachedDecision = evaluateLocalDecision({
+      latestState.cachedDecision = evaluateLocalDecision({
         config,
-        state,
+        state: latestState,
         nowMs: Date.now(),
         isOffline: false,
         pluginVersion: getCurrentPluginVersion(),
       });
-      saveState(dataDir, state);
+      saveState(dataDir, latestState);
       appendHookLog(dataDir, `refresh-worker synced (events=${outbox.length}, snapshot=${Boolean(snapshot)})`);
     } else {
-      const full = await client.getState(5000);
-      applyServerStateSnapshot(state, full);
-      state.cachedDecision = evaluateLocalDecision({
+      const full = await client.getState(8000, { retries: 1 });
+      const latestState = loadState(dataDir);
+      latestState.lastSyncAttemptAt = attemptAt;
+      if (snapshot) {
+        latestState.usageSnapshot = snapshot;
+        latestState.lastUsageSnapshotAt = snapshot.capturedAt;
+      }
+      applyServerStateSnapshot(latestState, full);
+      latestState.cachedDecision = evaluateLocalDecision({
         config,
-        state,
+        state: latestState,
         nowMs: Date.now(),
         isOffline: false,
         pluginVersion: getCurrentPluginVersion(),
       });
-      saveState(dataDir, state);
+      saveState(dataDir, latestState);
       appendHookLog(dataDir, 'refresh-worker pulled state');
     }
   } catch (err) {
-    state.lastSyncError = err?.message || String(err);
-    if (err instanceof SyncHttpError && err.authError) {
-      state.authRevoked = true;
+    const latestState = loadState(dataDir);
+    latestState.lastSyncAttemptAt = attemptAt;
+    if (snapshot) {
+      latestState.usageSnapshot = snapshot;
+      latestState.lastUsageSnapshotAt = snapshot.capturedAt;
     }
-    saveState(dataDir, state);
-    appendHookLog(dataDir, `refresh-worker sync error: ${state.lastSyncError}`);
+    latestState.lastSyncError = err?.message || String(err);
+    if (err instanceof SyncHttpError && err.authError) {
+      latestState.authRevoked = true;
+    }
+    saveState(dataDir, latestState);
+    appendHookLog(dataDir, `refresh-worker sync error: ${latestState.lastSyncError}`);
   } finally {
     try {
       if (fs.existsSync(refreshLockFile)) {

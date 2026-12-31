@@ -205,7 +205,7 @@ async function handleSessionStart(payload, dataDir) {
         events: outbox,
         fromHook: true,
         clientVersion: getCurrentPluginVersion(),
-      }, 2500);
+      }, 5500);
       const confirmed = new Set([...(rep.acceptedTurnIds || []), ...(rep.duplicateTurnIds || [])]);
       if (confirmed.size > 0) {
         pruneOutboxByTurnIds(dataDir, confirmed);
@@ -218,7 +218,7 @@ async function handleSessionStart(payload, dataDir) {
     }
 
     if (outbox.length === 0 || config.role === 'master') {
-      const full = await client.getState(2500);
+      const full = await client.getState(outbox.length > 0 ? 3500 : 5500);
       applyServerStateSnapshot(state, full);
     }
 
@@ -324,7 +324,7 @@ async function handlePreInvocation(payload, dataDir) {
           bucket: resolvedBucket,
           offlinePending: residualPending,
           clientVersion: getCurrentPluginVersion(),
-        }, 2400);
+        }, 5500);
         const confirmed = new Set([...(rep.acceptedTurnIds || []), ...(rep.duplicateTurnIds || [])]);
         if (confirmed.size > 0) {
           pruneOutboxByTurnIds(dataDir, confirmed);
@@ -342,7 +342,7 @@ async function handlePreInvocation(payload, dataDir) {
           clientTime: new Date(nowMs).toISOString(),
           hookVersion: getCurrentPluginVersion(),
           offlinePending: state.localOfflinePending,
-        }, 2400);
+        }, 5500);
         applyServerStateSnapshot(state, authRes);
         serverAuthChecked = true;
       }
@@ -356,6 +356,9 @@ async function handlePreInvocation(payload, dataDir) {
       }
       saveState(dataDir, state);
       appendHookLog(dataDir, `PreInvocation sync error: ${state.lastSyncError}`);
+      if (isOffline) {
+        triggerBackgroundRefresh(dataDir, { minIntervalMs: 15_000 });
+      }
     }
   } else if (state.lastSyncError && (!Number.isFinite(lastOkMs) || nowMs - lastOkMs > 60_000)) {
     isOffline = true;
@@ -499,7 +502,7 @@ async function handlePostInvocation(payload, dataDir) {
       fromHook: true,
       modelName: payload.modelName || '',
       clientVersion: getCurrentPluginVersion(),
-    }, 2800);
+    }, 5500);
     const confirmed = new Set([...(rep.acceptedTurnIds || []), ...(rep.duplicateTurnIds || [])]);
     if (confirmed.size > 0) {
       pruneOutboxByTurnIds(dataDir, confirmed);

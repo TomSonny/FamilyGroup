@@ -4,7 +4,7 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 
-const app = new App({ name: 'Family Quota Guard', version: '1.3.4' }, {});
+const app = new App({ name: 'Family Quota Guard', version: '1.3.5' }, {});
 
 const uiState = {
   data: null,
@@ -1049,8 +1049,8 @@ function renderResetFreePoolSection(data) {
 
 function renderForceUpdateGate(data) {
   const enf = data?.updateEnforcement || {};
-  const minVer = enf.minRequiredVersion || data?.policy?.updatePolicy?.minRequiredVersion || '1.3.4';
-  const curVer = data?.pluginVersion || enf.currentVersion || '1.3.4';
+  const minVer = enf.minRequiredVersion || data?.policy?.updatePolicy?.minRequiredVersion || '1.3.5';
+  const curVer = data?.pluginVersion || enf.currentVersion || '1.3.5';
   const note = enf.updateMessage || data?.policy?.updatePolicy?.updateMessage || '';
   const pushedAt = enf.pushedAt || data?.policy?.updatePolicy?.pushedAt || null;
   return `
@@ -1122,7 +1122,7 @@ function renderSetupView() {
         </div>
       </div>
       <div class="fqg-actions">
-        <span class="fqg-badge">${esc(fmtVersion(uiState.data?.pluginVersion || '1.3.4'))}</span>
+        <span class="fqg-badge">${esc(fmtVersion(uiState.data?.pluginVersion || '1.3.5'))}</span>
         <button class="fqg-btn small" data-action="check-update" ${uiState.busy ? 'disabled' : ''}>检查更新</button>
         <span class="fqg-badge warn">未配置</span>
       </div>
@@ -1421,7 +1421,7 @@ function renderMasterPolicy(data) {
   };
   const up = p.updatePolicy || {};
   if (!uiState.pushUpdate.initialized) {
-    uiState.pushUpdate.minVersion = up.minRequiredVersion || data.pluginVersion || '1.3.4';
+    uiState.pushUpdate.minVersion = up.minRequiredVersion || data.pluginVersion || '1.3.5';
     uiState.pushUpdate.forceUpdate = up.forceUpdate !== undefined ? Boolean(up.forceUpdate) : true;
     uiState.pushUpdate.message = up.updateMessage || '';
     uiState.pushUpdate.initialized = true;
@@ -1600,7 +1600,7 @@ function renderMasterView(data) {
         </div>
       </div>
       <div class="fqg-actions">
-        <span class="fqg-badge">${esc(fmtVersion(data.pluginVersion || '1.3.4'))}</span>
+        <span class="fqg-badge">${esc(fmtVersion(data.pluginVersion || '1.3.5'))}</span>
         <button class="fqg-btn small" data-action="check-update" ${uiState.busy ? 'disabled' : ''}>检查更新</button>
         ${p.mode === 'shared_pool' ? `<button class="fqg-btn small" data-action="toggle-contribute" ${uiState.busy ? 'disabled' : ''}>${uiState.contribute.open ? '收起贡献' : '贡献/赠予额度'}</button>` : ''}
         <span class="fqg-badge info">母号管理</span>
@@ -1696,8 +1696,14 @@ function renderMemberView(data) {
 
   let statusBadge = '<span class="fqg-badge ok">正常使用</span>';
   if (enf.required) statusBadge = '<span class="fqg-badge danger">需强制更新</span>';
-  else if (!decision.allowed) statusBadge = '<span class="fqg-badge danger">已超额拦截</span>';
   else if (self.paused) statusBadge = '<span class="fqg-badge danger">已暂停</span>';
+  else if (data.syncMeta?.authRevoked || decision.code === 'MEMBER_REVOKED') statusBadge = '<span class="fqg-badge danger">令牌已失效</span>';
+  else if (!decision.allowed && (decision.code === 'OFFLINE_GRACE_EXPIRED' || decision.code === 'OFFLINE_STRICT_BLOCK')) {
+    statusBadge = anyFree
+      ? '<span class="fqg-badge warn">同步超时 · 自由池可用</span>'
+      : '<span class="fqg-badge danger">离线超时拦截</span>';
+  }
+  else if (!decision.allowed) statusBadge = '<span class="fqg-badge danger">已超额拦截</span>';
   else if (decision.inOfflineGrace) statusBadge = `<span class="fqg-badge warn">离线宽限中 (${decision.graceRemainingMinutes ?? 0}分钟)</span>`;
   else if (anyFree) statusBadge = '<span class="fqg-badge ok">自由额度池开放中</span>';
 
@@ -1713,7 +1719,7 @@ function renderMemberView(data) {
         </div>
       </div>
       <div class="fqg-actions">
-        <span class="fqg-badge">${esc(fmtVersion(data.pluginVersion || '1.3.4'))}</span>
+        <span class="fqg-badge">${esc(fmtVersion(data.pluginVersion || '1.3.5'))}</span>
         <button class="fqg-btn small" data-action="check-update" ${uiState.busy ? 'disabled' : ''}>检查更新</button>
         ${statusBadge}
         <button class="fqg-btn small primary" data-action="sync-now" ${uiState.busy ? 'disabled' : ''}>${uiState.busy ? '同步中...' : '立即同步'}</button>
@@ -1862,6 +1868,8 @@ root.addEventListener('click', async (ev) => {
         showToast(`同步完成：检测到 ${names} 额度重置，已重置家庭组全员用量`);
       } else if (sr?.usageError) {
         showToast(`已同步云端状态（本机额度采集失败：${sr.usageError}）`, true);
+      } else if (sr?.usageCliMissing) {
+        showToast('已同步云端最新额度状态（未检测到 agy CLI，共享池余量由母号自动校准）');
       } else {
         showToast('已同步最新额度状态');
       }
@@ -2043,10 +2051,10 @@ root.addEventListener('click', async (ev) => {
       );
       render();
     } else if (action === 'up-fill-current') {
-      uiState.pushUpdate.minVersion = uiState.data?.pluginVersion || '1.3.4';
+      uiState.pushUpdate.minVersion = uiState.data?.pluginVersion || '1.3.5';
       render();
     } else if (action === 'push-force-update') {
-      const minRequiredVersion = document.getElementById('up-min-version')?.value.trim() || uiState.data?.pluginVersion || '1.3.4';
+      const minRequiredVersion = document.getElementById('up-min-version')?.value.trim() || uiState.data?.pluginVersion || '1.3.5';
       const forceUpdate = Boolean(document.getElementById('up-force-toggle')?.checked);
       const updateMessage = document.getElementById('up-message')?.value.trim() || '';
       uiState.pushUpdate = { minVersion: minRequiredVersion, forceUpdate, message: updateMessage, initialized: true };
@@ -2074,7 +2082,7 @@ root.addEventListener('click', async (ev) => {
       showToast(`已按远端最新版推送强制热更新 v${up?.minRequiredVersion || ''}`);
     } else if (action === 'clear-force-update') {
       await callAppTool('quota_app_push_update', {
-        minRequiredVersion: uiState.pushUpdate.minVersion || uiState.data?.pluginVersion || '1.3.4',
+        minRequiredVersion: uiState.pushUpdate.minVersion || uiState.data?.pluginVersion || '1.3.5',
         forceUpdate: false,
         updateMessage: uiState.pushUpdate.message || '',
       });

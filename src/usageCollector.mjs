@@ -13,6 +13,8 @@ export function findAgyBinary() {
     const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
     const candidate = path.join(localAppData, 'agy', 'bin', 'agy.exe');
     if (fs.existsSync(candidate)) return candidate;
+    const altCandidate = path.join(os.homedir(), '.local', 'bin', 'agy.exe');
+    if (fs.existsSync(altCandidate)) return altCandidate;
     return 'agy.exe';
   }
   const candidates = [
@@ -92,7 +94,11 @@ export function collectAgyUsage({ timeoutMs = 25000 } = {}) {
       },
       (err, stdout, stderr) => {
         if (err) {
-          reject(new Error(`执行 agy usage --json 失败: ${err.message}${stderr ? ` (${stderr.trim()})` : ''}`));
+          const outErr = new Error(`执行 agy usage --json 失败: ${err.message}${stderr ? ` (${stderr.trim()})` : ''}`);
+          if (err?.code === 'ENOENT') {
+            outErr.code = 'AGY_CLI_NOT_FOUND';
+          }
+          reject(outErr);
           return;
         }
         try {

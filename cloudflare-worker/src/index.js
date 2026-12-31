@@ -24,7 +24,7 @@ export default {
     const pathname = url.pathname.replace(/\/+$/, '') || '/';
 
     if (request.method === 'GET' && pathname === '/healthz') {
-      return jsonResponse({ ok: true, service: 'family-quota-guard-sync', version: '1.3.4' });
+      return jsonResponse({ ok: true, service: 'family-quota-guard-sync', version: '1.3.5' });
     }
 
     if (request.method === 'POST' && pathname === '/api/families/init') {

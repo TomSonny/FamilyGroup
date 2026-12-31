@@ -12,7 +12,7 @@ function readPluginVersion() {
   } catch {
     // fallback below
   }
-  return '1.3.4';
+  return '1.3.5';
 }
 export function getCurrentPluginVersion() {
   return readPluginVersion();
@@ -129,6 +129,7 @@ export function defaultState() {
     lastSuccessfulSyncAt: null,
     lastSyncAttemptAt: null,
     lastSyncError: null,
+    serverClockOffsetMs: 0,
     authRevoked: false,
     lastUsageSnapshotAt: null,
     usageSnapshot: null,

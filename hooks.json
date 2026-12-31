@@ -4,7 +4,7 @@
       {
         "type": "command",
         "command": "node ./hooks/hook-entry.mjs SessionStart",
-        "timeout": 6
+        "timeout": 10
       }
     ],
     "PreInvocation": [
@@ -18,7 +18,7 @@
       {
         "type": "command",
         "command": "node ./hooks/hook-entry.mjs PostInvocation",
-        "timeout": 8
+        "timeout": 10
       }
     ],
     "Stop": [

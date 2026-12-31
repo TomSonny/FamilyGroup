@@ -268,25 +268,39 @@ export function computeBucketResetWindow(poolBucket, policy, bucket, nowMs = Dat
   const cycleResetTime = poolBucket?.cycleResetTime || null;
   const resetMs = cycleResetTime ? Date.parse(cycleResetTime) : NaN;
   const msUntilReset = Number.isFinite(resetMs) ? resetMs - nowMs : null;
+  const lastSnapMs = poolBucket?.lastSnapshotAt ? Date.parse(poolBucket.lastSnapshotAt) : NaN;
   const noticeActive =
     rel.noticeHoursBeforeReset > 0 &&
     msUntilReset !== null &&
     msUntilReset > 0 &&
     msUntilReset <= rel.noticeHoursBeforeReset * 3600_000;
-  const inFreePoolWindow =
+  const awaitingPostResetRollover =
     mode === 'shared_pool' &&
     rel.freePoolEnabled &&
     rel.freePoolHoursBeforeReset > 0 &&
     msUntilReset !== null &&
-    msUntilReset > 0 &&
-    msUntilReset <= rel.freePoolHoursBeforeReset * 3600_000;
+    msUntilReset <= 0 &&
+    msUntilReset >= -48 * 3600_000 &&
+    (!Number.isFinite(lastSnapMs) || lastSnapMs < resetMs);
+  const inFreePoolWindow =
+    (mode === 'shared_pool' &&
+      rel.freePoolEnabled &&
+      rel.freePoolHoursBeforeReset > 0 &&
+      msUntilReset !== null &&
+      msUntilReset > 0 &&
+      msUntilReset <= rel.freePoolHoursBeforeReset * 3600_000) ||
+    awaitingPostResetRollover;
   const poolRemainingPct =
     typeof poolBucket?.remainingFraction === 'number' && Number.isFinite(poolBucket.remainingFraction)
       ? roundPct(poolBucket.remainingFraction * 100)
       : null;
   let freePoolRemainingPct = 0;
   if (inFreePoolWindow) {
-    freePoolRemainingPct = poolRemainingPct === null ? null : roundPct(Math.max(0, poolRemainingPct));
+    if (awaitingPostResetRollover && (poolRemainingPct === null || poolRemainingPct <= 0)) {
+      freePoolRemainingPct = 100;
+    } else {
+      freePoolRemainingPct = poolRemainingPct === null ? null : roundPct(Math.max(0, poolRemainingPct));
+    }
   }
   const freePoolActive = inFreePoolWindow && (freePoolRemainingPct === null || freePoolRemainingPct > 0);
   return {
@@ -299,6 +313,7 @@ export function computeBucketResetWindow(poolBucket, policy, bucket, nowMs = Dat
     freePoolIncludeReserveFloor: rel.freePoolIncludeReserveFloor,
     freePoolAllowZeroCapMembers: rel.freePoolAllowZeroCapMembers,
     inFreePoolWindow,
+    awaitingPostResetRollover,
     freePoolActive,
     freePoolRemainingPct,
   };

@@ -94,33 +94,55 @@ export function formatDurationZh(ms) {
   return `${mins}分钟`;
 }
 
+export function getEffectiveNowMs(state, nowMs = Date.now()) {
+  const offset = Number(state?.serverClockOffsetMs);
+  if (Number.isFinite(offset) && Math.abs(offset) >= 5000) {
+    return nowMs + offset;
+  }
+  return nowMs;
+}
+
 export function computeBucketResetWindow(poolBucket, policy, bucket, nowMs = Date.now()) {
   const rel = normalizeResetReleasePolicy(policy);
   const mode = policy?.mode || 'shared_pool';
   const cycleResetTime = poolBucket?.cycleResetTime || null;
   const resetMs = cycleResetTime ? Date.parse(cycleResetTime) : NaN;
   const msUntilReset = Number.isFinite(resetMs) ? resetMs - nowMs : null;
+  const lastSnapMs = poolBucket?.lastSnapshotAt ? Date.parse(poolBucket.lastSnapshotAt) : NaN;
   const noticeActive =
     rel.noticeHoursBeforeReset > 0 &&
     msUntilReset !== null &&
     msUntilReset > 0 &&
     msUntilReset <= rel.noticeHoursBeforeReset * 3600_000;
-  const inFreePoolWindow =
+  const awaitingPostResetRollover =
     mode === 'shared_pool' &&
     rel.freePoolEnabled &&
     rel.freePoolHoursBeforeReset > 0 &&
     msUntilReset !== null &&
-    msUntilReset > 0 &&
-    msUntilReset <= rel.freePoolHoursBeforeReset * 3600_000;
+    msUntilReset <= 0 &&
+    msUntilReset >= -48 * 3600_000 &&
+    (!Number.isFinite(lastSnapMs) || lastSnapMs < resetMs);
+  const inFreePoolWindow =
+    (mode === 'shared_pool' &&
+      rel.freePoolEnabled &&
+      rel.freePoolHoursBeforeReset > 0 &&
+      msUntilReset !== null &&
+      msUntilReset > 0 &&
+      msUntilReset <= rel.freePoolHoursBeforeReset * 3600_000) ||
+    awaitingPostResetRollover;
   const poolRemainingPct =
     typeof poolBucket?.remainingPct === 'number' && Number.isFinite(poolBucket.remainingPct)
       ? Math.max(0, Math.min(100, Math.round(poolBucket.remainingPct * 1000) / 1000))
       : null;
   let freePoolRemainingPct = 0;
   if (inFreePoolWindow) {
-    freePoolRemainingPct = poolRemainingPct === null
-      ? null
-      : Math.round(Math.max(0, poolRemainingPct) * 1000) / 1000;
+    if (awaitingPostResetRollover && (poolRemainingPct === null || poolRemainingPct <= 0)) {
+      freePoolRemainingPct = 100;
+    } else {
+      freePoolRemainingPct = poolRemainingPct === null
+        ? null
+        : Math.round(Math.max(0, poolRemainingPct) * 1000) / 1000;
+    }
   }
   const freePoolActive = inFreePoolWindow && (freePoolRemainingPct === null || freePoolRemainingPct > 0);
   return {
@@ -133,6 +155,7 @@ export function computeBucketResetWindow(poolBucket, policy, bucket, nowMs = Dat
     freePoolIncludeReserveFloor: rel.freePoolIncludeReserveFloor,
     freePoolAllowZeroCapMembers: rel.freePoolAllowZeroCapMembers,
     inFreePoolWindow,
+    awaitingPostResetRollover,
     freePoolActive,
     freePoolRemainingPct,
   };
@@ -141,11 +164,12 @@ export function computeBucketResetWindow(poolBucket, policy, bucket, nowMs = Dat
 export function collectResetNotices({ state, nowMs = Date.now() }) {
   const policy = state?.policy || state?.cachedPolicy || {};
   const pool = state?.cachedPoolState || state?.poolState || {};
+  const effectiveNowMs = getEffectiveNowMs(state, nowMs);
   const notices = [];
   for (const b of BUCKETS) {
     const poolBucket = pool?.[b];
     if (!poolBucket) continue;
-    const win = computeBucketResetWindow(poolBucket, policy, b, nowMs);
+    const win = computeBucketResetWindow(poolBucket, policy, b, effectiveNowMs);
     if (!win.noticeActive) continue;
     const remainingPct =
       typeof poolBucket.remainingPct === 'number' && Number.isFinite(poolBucket.remainingPct)
@@ -254,9 +278,12 @@ export function evaluateLocalDecision({ config, state, modelName, bucket, nowMs 
   const graceMinutes = Math.max(0, Number(policy.offlinePolicy?.graceMinutes ?? 10));
   const lastOkMs = state?.lastSuccessfulSyncAt ? Date.parse(state.lastSuccessfulSyncAt) : NaN;
   const offlineElapsedMs = Number.isFinite(lastOkMs) ? Math.max(0, nowMs - lastOkMs) : Infinity;
+  const effectiveNowMs = getEffectiveNowMs(state, nowMs);
 
   let inOfflineGrace = false;
   let graceRemainingMinutes = null;
+  let offlineGraceExpired = false;
+  let offlineExpiredReason = '';
 
   if (isOffline || (Number.isFinite(lastOkMs) && offlineElapsedMs > 60_000) || !Number.isFinite(lastOkMs)) {
     if (isOffline && offlineMode === 'strict') {
@@ -276,18 +303,10 @@ export function evaluateLocalDecision({ config, state, modelName, bucket, nowMs 
       const graceMs = graceMinutes * 60_000;
       if (isOffline && offlineElapsedMs > graceMs) {
         const mins = Number.isFinite(offlineElapsedMs) ? Math.floor(offlineElapsedMs / 60_000) : '未知';
-        return {
-          allowed: false,
-          code: 'OFFLINE_GRACE_EXPIRED',
-          reason: `⛔ Family Quota Guard：已离线超过宽限期（已离线 ${mins} 分钟 / 上限 ${graceMinutes} 分钟），无法同步最新额度。为保护家庭组周额度，已暂停继续使用，请恢复网络后重试。`,
-          inOfflineGrace: false,
-          graceRemainingMinutes: 0,
-          freePoolActive: false,
-          freePoolRemainingPct: 0,
-          blockedBuckets: ['gemini', 'thirdParty'],
-        };
-      }
-      if (isOffline) {
+        offlineGraceExpired = true;
+        offlineExpiredReason = `⛔ Family Quota Guard：已离线超过宽限期（已离线 ${mins} 分钟 / 上限 ${graceMinutes} 分钟），无法同步最新额度。为保护家庭组周额度，已暂停继续使用，请恢复网络后重试。`;
+        graceRemainingMinutes = 0;
+      } else if (isOffline) {
         inOfflineGrace = true;
         graceRemainingMinutes = Number.isFinite(offlineElapsedMs)
           ? Math.max(0, Math.ceil((graceMs - offlineElapsedMs) / 60_000))
@@ -346,7 +365,7 @@ export function evaluateLocalDecision({ config, state, modelName, bucket, nowMs 
     const usedPct = clampPct(baseUsed + estimatedExtraPct);
     const personalUsedPct = clampPct(basePersonal + estimatedExtraPct);
     const reserveFloorPct = 0;
-    const win = computeBucketResetWindow(poolBucket, policy, b, nowMs);
+    const win = computeBucketResetWindow(poolBucket, policy, b, effectiveNowMs);
 
     const fpMeta = poolBucket.freePool || {};
     const contribRawRem = Math.max(0, Number(fpMeta.contributedRawRemainingPct ?? 0));
@@ -354,8 +373,11 @@ export function evaluateLocalDecision({ config, state, modelName, bucket, nowMs 
       ? contribRawRem
       : Math.max(0, Math.min(contribRawRem, Math.max(0, poolRemainingPct)));
     const contribActive = policy.mode === 'shared_pool' && contribRem > 0;
+    const personalHeadroom = typeof limitPct === 'number' && Number.isFinite(limitPct)
+      ? Math.max(0, Math.round((limitPct - basePersonal) * 1000) / 1000)
+      : null;
     const pendingOverflow = typeof limitPct === 'number' && Number.isFinite(limitPct)
-      ? Math.max(0, personalUsedPct - limitPct)
+      ? Math.max(0, Math.round((estimatedExtraPct - personalHeadroom) * 1000) / 1000)
       : 0;
 
     let res;
@@ -374,13 +396,13 @@ export function evaluateLocalDecision({ config, state, modelName, bucket, nowMs 
           freePoolActive: false,
           freePoolSource: 'none',
           freePoolRemainingPct: win.freePoolRemainingPct,
-          inOfflineGrace,
-          graceRemainingMinutes,
+          inOfflineGrace: false,
+          graceRemainingMinutes: offlineGraceExpired ? 0 : graceRemainingMinutes,
         };
       } else {
         res = {
           allowed: true,
-          code: inOfflineGrace ? 'OK_OFFLINE_GRACE' : 'OK_FREE_POOL',
+          code: 'OK_FREE_POOL',
           reason: '',
           bucket: b,
           usedPct,
@@ -391,10 +413,27 @@ export function evaluateLocalDecision({ config, state, modelName, bucket, nowMs 
           freePoolActive: true,
           freePoolSource: contribActive ? 'both' : 'reset_window',
           freePoolRemainingPct: win.freePoolRemainingPct,
-          inOfflineGrace,
-          graceRemainingMinutes,
+          inOfflineGrace: Boolean(isOffline),
+          graceRemainingMinutes: offlineGraceExpired ? 0 : graceRemainingMinutes,
         };
       }
+    } else if (offlineGraceExpired) {
+      res = {
+        allowed: false,
+        code: 'OFFLINE_GRACE_EXPIRED',
+        reason: offlineExpiredReason,
+        bucket: b,
+        usedPct,
+        personalUsedPct,
+        limitPct: limitPct ?? null,
+        poolRemainingPct,
+        reserveFloorPct,
+        freePoolActive: false,
+        freePoolSource: 'none',
+        freePoolRemainingPct: 0,
+        inOfflineGrace: false,
+        graceRemainingMinutes: 0,
+      };
     } else if (typeof limitPct === 'number' && Number.isFinite(limitPct) && personalUsedPct >= limitPct) {
       if (limitPct === 0 && !win.freePoolAllowZeroCapMembers) {
         res = {
@@ -525,9 +564,14 @@ export function evaluateLocalDecision({ config, state, modelName, bucket, nowMs 
     const bRes = bucketResults[blockedBucket];
     const otherBucket = blockedBucket === 'thirdParty' ? 'gemini' : 'thirdParty';
     const trimmedModel = modelName ? String(modelName).trim() : '';
-    const reason = trimmedModel && bucketResults[otherBucket].allowed
-      ? `⛔ Family Quota Guard：当前模型「${trimmedModel}」无法确定所属额度桶，且您的 ${BUCKET_LABELS[blockedBucket]} 已受限（${bRes.reason.replace(/^⛔ Family Quota Guard：/, '')}）。请手动切换至允许的 ${BUCKET_LABELS[otherBucket]} 模型后继续。`
-      : bRes.reason;
+    let reason;
+    if (!trimmedModel && bRes.code === 'OFFLINE_GRACE_EXPIRED' && bucketResults[otherBucket].allowed && bucketResults[otherBucket].freePoolActive) {
+      reason = `⛔ Family Quota Guard：同步超时已超过离线宽限期，${BUCKET_LABELS[blockedBucket]} 已暂停使用；${BUCKET_LABELS[otherBucket]} 当前处于共享自由额度池开放期，仍可继续使用，请恢复网络后点击「立即同步」。`;
+    } else if (trimmedModel && bucketResults[otherBucket].allowed) {
+      reason = `⛔ Family Quota Guard：当前模型「${trimmedModel}」无法确定所属额度桶，且您的 ${BUCKET_LABELS[blockedBucket]} 已受限（${bRes.reason.replace(/^⛔ Family Quota Guard：/, '')}）。请手动切换至允许的 ${BUCKET_LABELS[otherBucket]} 模型后继续。`;
+    } else {
+      reason = bRes.reason;
+    }
     return {
       ...bRes,
       reason,
